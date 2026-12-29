@@ -27,6 +27,8 @@
   let canCancel = $state(false)
   let busy = $derived(progress !== null)
   let confirming = $state.raw<Checked | null>(null)
+  /** Whether the user confirms moving empty files, not duplicates. */
+  let confirmingEmpty = $state(false)
   let message = $state.raw<{ title: string; text: string; skipped: Skipped[] } | null>(null)
   let filter = $state<Level | 'all' | 'problems'>('all')
   let search = $state('')
@@ -100,7 +102,15 @@
     if (!found) return
     const left = new Set(allFiles(found).flatMap((file) => (file.removable ? [file.id] : [])))
     results = found
+    if (filter === 'problems' && found.problems.length === 0) filter = 'all'
     ticked = new Set([...ticked].filter((id) => left.has(id)))
+  }
+
+  async function confirm(action: () => Promise<Checked>, empty: boolean) {
+    const checked = await run('Checking files', action)
+    if (!checked) return
+    confirmingEmpty = empty
+    confirming = checked
   }
 
   function tick(changes: Map<number, boolean>) {
@@ -168,6 +178,7 @@
     for (const group of results?.groups ?? []) counts[group.level] += 1
     return counts
   })
+  let emptyFiles = $derived(results?.problems.filter((problem) => problem.empty).length ?? 0)
   let tickedBytes = $derived.by(() => {
     const sizes = new Map(results ? allFiles(results).map((file) => [file.id, file.size]) : [])
     return [...ticked].reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
@@ -274,8 +285,18 @@
         </div>
         {#if filter === 'problems'}
           <div class="page">
-            <p class="muted">These files could not be fully checked. They are never moved.</p>
+            <div class="row">
+              <p class="grow muted">
+                These files could not be fully checked. Only empty files can be moved from here.
+              </p>
+              {#if emptyFiles > 0}
+                <button disabled={busy} onclick={() => confirm(api.checkEmpty, true)}>
+                  Move {count(emptyFiles, 'empty file')} to quarantine…
+                </button>
+              {/if}
+            </div>
             <SkippedList
+              title="with problems"
               skipped={results.problems.map(({ path, detail }) => ({ path, reason: detail }))}
             />
           </div>
@@ -319,9 +340,7 @@
           <button
             class="primary"
             disabled={busy || ticked.size === 0}
-            onclick={async () => {
-              confirming = (await run('Checking files', () => api.check([...ticked]))) ?? null
-            }}>Move to quarantine…</button
+            onclick={() => confirm(() => api.check([...ticked]), false)}>Move to quarantine…</button
           >
         </footer>
       {:else}
@@ -416,12 +435,12 @@
 {:else if confirming}
   {const { files, likely, bytes, skipped } = $derived(confirming)}
   <Dialog
-    title={files === 0 ? 'Nothing to move' : `Move ${count(files, 'file')} to quarantine?`}
+    title={files === 0 ? 'Nothing to move' : `Move ${count(files, confirmingEmpty ? 'empty file' : 'file')} to quarantine?`}
     onclose={() => (confirming = null)}
   >
     {#if files > 0}
       <p>
-        {size(bytes)} in total. You can restore them from the Quarantine tab until you delete them.
+        {confirmingEmpty ? 'There is nothing in these files.' : `${size(bytes)} in total.`} You can restore them from the Quarantine tab until you delete them.
       </p>
     {/if}
     {#if likely > 0}

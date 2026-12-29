@@ -238,6 +238,38 @@ fn pictures_and_music_have_their_own_folders_and_results() {
 }
 
 #[test]
+fn empty_files_move_from_the_problems() {
+    let (fixture, results) = Fixture::new();
+    let session = &fixture.session;
+    let before = fixture.files();
+    let empty = |results: &Results| results.problems.iter().filter(|row| row.empty).count();
+    assert_eq!(empty(&results), 1);
+
+    let checked = session.check_empty().unwrap();
+    assert_eq!((checked.files, checked.skipped.len()), (1, 0));
+    assert_eq!(session.clean(&|_| {}).unwrap().files, 1);
+    let after = session.results().unwrap().unwrap();
+    assert_eq!(after.problems.len(), results.problems.len() - 1);
+    assert_eq!(suggested(&after), suggested(&results));
+    assert_eq!(session.quarantine().unwrap()[0].kept, None);
+
+    session.restore(&fixture.quarantine_ids()).unwrap();
+    assert_eq!(fixture.files(), before);
+    assert_eq!(empty(&session.results().unwrap().unwrap()), 1);
+
+    // Protected files are still listed, but cannot be moved.
+    session.protect(&[fixture.root.join("music")]).unwrap();
+    let guarded = session.results().unwrap().unwrap();
+    assert_eq!(guarded.problems.len(), results.problems.len());
+    assert_eq!(empty(&guarded), 0);
+    assert_eq!(session.check_empty().unwrap().files, 0);
+
+    // Without results on the screen there is nothing to confirm.
+    session.set_kind("pictures").unwrap();
+    assert!(session.check_empty().is_err());
+}
+
+#[test]
 fn deleting_needs_the_typed_word() {
     let (fixture, results) = Fixture::new();
     let chosen = suggested(&results);

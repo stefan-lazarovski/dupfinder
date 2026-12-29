@@ -90,7 +90,7 @@
           />
           <div class="grow">
             <div class="path">{file.path}</div>
-            <div class="path muted">Kept: {file.kept}</div>
+            <div class="path muted">{file.kept === null ? 'Empty file' : `Kept: ${file.kept}`}</div>
           </div>
           <span>{size(file.size)}</span>
         </li>

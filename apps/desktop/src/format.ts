@@ -6,7 +6,7 @@ export function levelName(level: Level, kind: Kind): string {
 }
 
 export function size(bytes: number): string {
-  if (bytes > 0 && bytes < 1e5) return `${Math.ceil(bytes / 1e3)} KB`
+  if (bytes < 1e5) return `${Math.ceil(bytes / 1e3)} KB`
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`
 }
 

@@ -605,6 +605,116 @@ fn kept_copies_can_be_replaced_later() {
     assert!(b.exists());
 }
 
+/// An empty song in a subfolder next to other files, scanned.
+fn one_empty() -> (Fixture, PathBuf) {
+    let fixture = Fixture::new();
+    fixture.write("a.mp3", &mp3(1));
+    fixture.write("b.mp3", &mp3(1));
+    fixture.write("broken.mp3", b"not music");
+    let empty = fixture.write("sub/empty.mp3", b"");
+    fixture.scan();
+    (fixture, empty)
+}
+
+fn empty_plan(fixture: &Fixture) -> Plan {
+    plan_empty(&fixture.database()).unwrap()
+}
+
+#[test]
+fn only_empty_files_are_moved_and_restored() {
+    let (fixture, empty) = one_empty();
+    let before = fixture.files();
+    let normal = fixture.plan(&[]);
+    assert!(normal.empty.is_empty());
+    assert_eq!(normal.moves.len(), 1);
+    assert!(fixture.plan(&[&empty]).moves.is_empty());
+
+    let plan = empty_plan(&fixture);
+    assert!(plan.moves.is_empty() && plan.skipped.is_empty());
+    assert_eq!(plan.empty, std::slice::from_ref(&empty));
+    assert_eq!(fixture.apply(&plan).done, std::slice::from_ref(&empty));
+    assert_eq!(fixture.in_quarantine(), 1);
+    assert!(empty_plan(&fixture).empty.is_empty());
+
+    assert_eq!(fixture.restore_all().done, [empty]);
+    assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn files_that_are_no_longer_empty_stay() {
+    // Changed before planning, and after it.
+    for plan_first in [false, true] {
+        let (fixture, empty) = one_empty();
+        let early = empty_plan(&fixture);
+        fs::write(&empty, mp3(2)).unwrap();
+        let plan = if plan_first {
+            early
+        } else {
+            empty_plan(&fixture)
+        };
+        let changes = fixture.apply(&plan);
+        assert!(changes.done.is_empty());
+        let skipped = if plan_first {
+            changes.skipped
+        } else {
+            plan.skipped
+        };
+        assert_eq!(reasons(&skipped), [NOT_EMPTY]);
+        assert_eq!(fs::read(&empty).unwrap(), mp3(2));
+    }
+
+    // Another name of the same file.
+    let (fixture, empty) = one_empty();
+    fs::hard_link(&empty, empty.with_file_name("other.txt")).unwrap();
+    let changes = fixture.apply(&empty_plan(&fixture));
+    assert_eq!(reasons(&changes.skipped), [HARD_LINKED]);
+    assert!(empty.exists());
+}
+
+#[test]
+fn protected_empty_files_stay() {
+    let (fixture, empty) = one_empty();
+    let old_plan = empty_plan(&fixture);
+    fixture.database().protect(empty.parent().unwrap()).unwrap();
+    let plan = empty_plan(&fixture);
+    assert!(plan.empty.is_empty());
+    assert_eq!(reasons(&plan.skipped), ["it is in a protected folder"]);
+    assert!(fixture.apply(&old_plan).done.is_empty());
+    assert!(empty.exists());
+}
+
+#[test]
+fn empty_files_are_deleted_only_while_empty() {
+    let (fixture, empty) = one_empty();
+    fixture.apply(&empty_plan(&fixture));
+    let entry = quarantined(&fixture.database()).unwrap().remove(0);
+    assert_eq!(entry.kept, None);
+    fs::write(&entry.quarantined, "content").unwrap();
+    let changes = fixture.delete_all();
+    assert_eq!(
+        reasons(&changes.skipped),
+        ["it changed while it was in quarantine"]
+    );
+    fs::write(&entry.quarantined, "").unwrap();
+    assert_eq!(fixture.delete_all().done, [empty]);
+    assert!(!entry.quarantined.exists());
+    assert_eq!(fixture.in_quarantine(), 0);
+}
+
+#[test]
+fn a_crash_while_moving_empty_files_is_settled() {
+    for step in ["logged", "changed"] {
+        let (fixture, _) = one_empty();
+        let before = fixture.files();
+        let plan = empty_plan(&fixture);
+        crash_at(step, || drop(fixture.apply(&plan)));
+        assert!(recover(&mut fixture.database()).unwrap().is_empty());
+        assert_eq!(fixture.in_quarantine(), usize::from(step == "changed"));
+        fixture.restore_all();
+        assert_eq!(fixture.files(), before);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn files_cannot_change_between_check_and_move() {

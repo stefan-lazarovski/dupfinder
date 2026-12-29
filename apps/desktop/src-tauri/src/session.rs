@@ -82,7 +82,8 @@ pub struct Done {
 pub struct QuarantineRow {
     pub id: i64,
     pub path: String,
-    pub kept: String,
+    /// `None` for an empty file.
+    pub kept: Option<String>,
     pub size: u64,
 }
 
@@ -245,9 +246,10 @@ impl Session {
 
     fn build(&self, database: &Database) -> Result<Option<Results>> {
         let plan = cleanup::plan(database, None).map_err(message)?;
+        let empty = cleanup::plan_empty(database).map_err(message)?;
         let current = self.current();
         let report = current.report.as_ref();
-        Ok(report.map(|report| results::build(report, &plan, &current.ids)))
+        Ok(report.map(|report| results::build(report, &plan, &empty, &current.ids)))
     }
 
     /// A file of the current results.
@@ -262,19 +264,38 @@ impl Session {
             let paths: Option<Vec<PathBuf>> = ids.iter().map(|&id| self.file(id)).collect();
             let paths = paths.ok_or("These results are out of date. Please scan again.")?;
             let plan = cleanup::plan(database, Some(&paths)).map_err(message)?;
-            let likely = |planned: &&cleanup::PlannedMove| planned.level == Level::Likely;
-            let checked = Checked {
-                files: plan.moves.len(),
-                likely: plan.moves.iter().filter(likely).count(),
-                bytes: plan.moves.iter().map(|planned| planned.size).sum(),
-                skipped: skipped_rows(&plan.skipped),
-            };
-            self.current().plan = Some(plan);
-            Ok(checked)
+            Ok(self.confirm(plan))
         })
     }
 
-    /// Moves the files of the last `check` to quarantine.
+    /// Checks which empty files can be moved. `clean` then moves exactly those.
+    pub fn check_empty(&self) -> Result<Checked> {
+        self.run(|database| {
+            let mut current = self.current();
+            current.plan = None;
+            if current.report.is_none() {
+                return Err("These results are out of date. Please scan again.".into());
+            }
+            drop(current);
+            let plan = cleanup::plan_empty(database).map_err(message)?;
+            Ok(self.confirm(plan))
+        })
+    }
+
+    /// Remembers the plan until the user confirms it.
+    fn confirm(&self, plan: Plan) -> Checked {
+        let likely = |planned: &&cleanup::PlannedMove| planned.level == Level::Likely;
+        let checked = Checked {
+            files: plan.moves.len() + plan.empty.len(),
+            likely: plan.moves.iter().filter(likely).count(),
+            bytes: plan.moves.iter().map(|planned| planned.size).sum(),
+            skipped: skipped_rows(&plan.skipped),
+        };
+        self.current().plan = Some(plan);
+        checked
+    }
+
+    /// Moves the files of the last `check` or `check_empty` to quarantine.
     pub fn clean(&self, progress: &(dyn Fn(ProgressText) + Sync)) -> Result<Done> {
         self.run(|database| {
             let plan = self.current().plan.take();
@@ -308,7 +329,7 @@ impl Session {
             let rows = entries.iter().map(|entry| QuarantineRow {
                 id: entry.id,
                 path: display_path(&entry.original),
-                kept: display_path(&entry.kept),
+                kept: entry.kept.as_deref().map(display_path),
                 size: entry.size,
             });
             Ok(rows.collect())

@@ -67,6 +67,11 @@ fn check(session: State<Session>, ids: Vec<usize>) -> Result<Checked> {
 }
 
 #[tauri::command(async)]
+fn check_empty(session: State<Session>) -> Result<Checked> {
+    session.check_empty()
+}
+
+#[tauri::command(async)]
 fn clean(session: State<Session>, progress: Channel<ProgressText>) -> Result<Done> {
     session.clean(&|text| drop(progress.send(text)))
 }
@@ -185,6 +190,7 @@ fn main() -> ExitCode {
             scan,
             results,
             check,
+            check_empty,
             clean,
             quarantine,
             restore,

@@ -21,6 +21,9 @@ use crate::recommend::{self, Details};
 use crate::scan::{hash_contents, stamp};
 use crate::{Database, Error, Kind, Level, display_path};
 
+const NOT_EMPTY: &str = "it is no longer empty, so scan again first";
+const HARD_LINKED: &str = "it has several names (hard links), so moving one frees no space";
+
 /// A file to move, and the copy that makes it unnecessary.
 #[derive(Clone, Debug)]
 pub struct PlannedMove {
@@ -64,6 +67,8 @@ pub struct Plan {
     /// What the last scan looked for.
     pub kind: Kind,
     pub moves: Vec<PlannedMove>,
+    /// Empty files to move. Only `plan_empty` fills this.
+    pub empty: Vec<PathBuf>,
     pub skipped: Vec<Skipped>,
     pub suggestions: Vec<Suggestion>,
     /// All files of the last scan's groups that are still there and unchanged.
@@ -138,6 +143,30 @@ pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Err
     }
     plan.moves.sort_by(|a, b| a.path.cmp(&b.path));
     plan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(plan)
+}
+
+/// Plans to move the files that were empty in the last scan, without changing anything.
+pub fn plan_empty(database: &Database) -> Result<Plan, Error> {
+    let protected = database.protected_folders()?;
+    let mut plan = Plan {
+        kind: database.last_kind()?,
+        ..Plan::default()
+    };
+    for path in database.empty_files()? {
+        let reason = match fs::metadata(&path) {
+            // Usually moved by an earlier cleanup.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => e.to_string(),
+            Ok(_) if is_protected(&path, &protected) => "it is in a protected folder".to_owned(),
+            Ok(metadata) if metadata.len() > 0 => NOT_EMPTY.to_owned(),
+            Ok(_) => {
+                plan.empty.push(path);
+                continue;
+            }
+        };
+        plan.skipped.push(Skipped::new(&path, reason));
+    }
     Ok(plan)
 }
 
@@ -257,7 +286,7 @@ fn add_move(file: &Candidate, others: &[&Candidate], plan: &mut Plan) {
         return skip("it is in a protected folder");
     }
     if file.file.linked {
-        return skip("it has several names (hard links), so moving one frees no space");
+        return skip(HARD_LINKED);
     }
     let same_audio = others
         .iter()
@@ -288,21 +317,37 @@ pub fn apply(
     let batch = database.next_batch()?;
     let mut changes = Changes::default();
     let leaving: HashSet<&PathBuf> = plan.moves.iter().map(|planned| &planned.path).collect();
+    let total = plan.moves.len() + plan.empty.len();
     for (done, planned) in plan.moves.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        progress(done, plan.moves.len());
+        progress(done, total);
         let result = if is_protected(&planned.path, &protected) {
             Err("it is in a protected folder".to_owned())
         } else if leaving.contains(&planned.keep) {
             Err("the copy to keep is about to be moved too".to_owned())
         } else {
-            quarantine(database, planned, &folders, batch)?
+            quarantine_copy(database, planned, &folders, batch)?
         };
         match result {
             Ok(()) => changes.done.push(planned.path.clone()),
             Err(reason) => changes.skipped.push(Skipped::new(&planned.path, reason)),
+        }
+    }
+    for (done, path) in plan.empty.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        progress(plan.moves.len() + done, total);
+        let result = if is_protected(path, &protected) {
+            Err("it is in a protected folder".to_owned())
+        } else {
+            quarantine_empty(database, path, &folders, batch)?
+        };
+        match result {
+            Ok(()) => changes.done.push(path.clone()),
+            Err(reason) => changes.skipped.push(Skipped::new(path, reason)),
         }
     }
     Ok(changes)
@@ -311,7 +356,7 @@ pub fn apply(
 /// The outer error stops the cleanup. The inner one only skips this file.
 type Attempt = Result<Result<(), String>, Error>;
 
-fn quarantine(
+fn quarantine_copy(
     database: &mut Database,
     planned: &PlannedMove,
     folders: &[PathBuf],
@@ -323,10 +368,56 @@ fn quarantine(
         Ok(files) => files,
         Err(reason) => return Ok(Err(reason)),
     };
+    let entry = LoggedMove {
+        id: 0,
+        batch,
+        original: planned.path.clone(),
+        quarantined: PathBuf::new(),
+        kept: Some(planned.keep.clone()),
+        size: planned.size,
+        file_hash: planned.file_hash,
+        state: MoveState::Quarantining,
+    };
+    let result = quarantine(database, entry, folders);
+    drop(open_files);
+    result
+}
+
+fn quarantine_empty(
+    database: &mut Database,
+    path: &Path,
+    folders: &[PathBuf],
+    batch: i64,
+) -> Attempt {
+    // Stays open until the move is done, so that nothing can be written to it on Windows.
+    let open_file = match recheck_empty(path) {
+        Ok(file) => file,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let entry = LoggedMove {
+        id: 0,
+        batch,
+        original: path.to_owned(),
+        quarantined: PathBuf::new(),
+        kept: None,
+        size: 0,
+        file_hash: blake3::hash(&[]).into(),
+        state: MoveState::Quarantining,
+    };
+    let result = quarantine(database, entry, folders);
+    drop(open_file);
+    result
+}
+
+/// Moves a checked file to its place in quarantine, which this adds to the entry.
+fn quarantine(database: &mut Database, mut entry: LoggedMove, folders: &[PathBuf]) -> Attempt {
     let target = folders.iter().find_map(|folder| {
-        let inside = planned.path.strip_prefix(folder).ok()?;
+        let inside = entry.original.strip_prefix(folder).ok()?;
         let quarantine = folder.join(QUARANTINE);
-        Some((quarantine.join(batch.to_string()).join(inside), quarantine))
+        Some((
+            quarantine.join(entry.batch.to_string()).join(inside),
+            quarantine,
+        ))
     });
     let Some((target, quarantine)) = target else {
         return Ok(Err("it is outside the scanned folders".to_owned()));
@@ -334,16 +425,7 @@ fn quarantine(
     if let Err(e) = prepare_target(&target, &quarantine) {
         return Ok(Err(format!("the quarantine folder cannot be used: {e}")));
     }
-    let mut entry = LoggedMove {
-        id: 0,
-        batch,
-        original: planned.path.clone(),
-        quarantined: target,
-        kept: planned.keep.clone(),
-        size: planned.size,
-        file_hash: planned.file_hash,
-        state: MoveState::Quarantining,
-    };
+    entry.quarantined = target;
     entry.id = database.log_move(&entry)?;
     checkpoint("logged");
     let result = change(
@@ -353,7 +435,6 @@ fn quarantine(
         MoveState::InPlace,
         || move_new(&entry.original, &entry.quarantined),
     )?;
-    drop(open_files);
     if result.is_err() {
         remove_empty_folders(&entry.quarantined);
     }
@@ -399,9 +480,22 @@ fn recheck(planned: &PlannedMove) -> Result<(File, File), String> {
     let ids = [&file, &keep].map(|open| file_id(open).map_err(|e| e.to_string()));
     let [id, keep_id] = ids;
     if links > 1 || id? == keep_id? {
-        return Err("it has several names (hard links), so moving one frees no space".to_owned());
+        return Err(HARD_LINKED.to_owned());
     }
     Ok((file, keep))
+}
+
+/// Makes sure that the file is still empty. Returns it opened.
+fn recheck_empty(path: &Path) -> Result<File, String> {
+    let file = open_for_move(path).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || is_online_only(&metadata) || metadata.len() > 0 {
+        return Err(NOT_EMPTY.to_owned());
+    }
+    if link_count(&file).map_err(|e| e.to_string())? > 1 {
+        return Err(HARD_LINKED.to_owned());
+    }
+    Ok(file)
 }
 
 fn prepare_target(target: &Path, quarantine: &Path) -> io::Result<()> {
@@ -473,7 +567,9 @@ pub fn delete(
 ) -> Result<Changes, Error> {
     let mut kept_by: HashMap<PathBuf, PathBuf> = HashMap::new();
     for entry in database.moves(&[MoveState::Quarantined, MoveState::Deleted])? {
-        kept_by.insert(entry.original, entry.kept);
+        if let Some(kept) = entry.kept {
+            kept_by.insert(entry.original, kept);
+        }
     }
     // The database decides what may be deleted, not the caller.
     let current: HashSet<i64> = quarantined(database)?
@@ -508,17 +604,21 @@ fn check_deletion(entry: &LoggedMove, kept_by: &HashMap<PathBuf, PathBuf>) -> Re
     if quarantine_folder(&entry.quarantined).is_none() {
         return Err("it is not in a quarantine folder".to_owned());
     }
-    // The kept copy may have been replaced by a better one in a later cleanup.
-    let mut kept = &entry.kept;
-    let mut seen = HashSet::new();
-    while !kept.is_file() {
-        match kept_by.get(kept) {
-            Some(next) if seen.insert(kept) => kept = next,
-            _ => {
-                let path = display_path(&entry.kept);
-                return Err(format!("this may be the last copy, because {path} is gone"));
+    if let Some(first) = &entry.kept {
+        // The kept copy may have been replaced by a better one in a later cleanup.
+        let mut kept = first;
+        let mut seen = HashSet::new();
+        while !kept.is_file() {
+            match kept_by.get(kept) {
+                Some(next) if seen.insert(kept) => kept = next,
+                _ => {
+                    let path = display_path(first);
+                    return Err(format!("this may be the last copy, because {path} is gone"));
+                }
             }
         }
+    } else if entry.size > 0 {
+        return Err("this may be the last copy".to_owned());
     }
     let link = fs::symlink_metadata(&entry.quarantined).map_err(|e| e.to_string())?;
     if !link.is_file() {

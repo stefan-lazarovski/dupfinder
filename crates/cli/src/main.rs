@@ -27,6 +27,7 @@ Usage: dupfinder <command> [--db FILE]
       --rehash              Read every file again instead of reusing stored results
   clean                     Show which duplicates of the last scan would be moved
       --remove FILE         Move just this file. Can be used more than once
+      --empty               Move the empty files of the last scan instead
       --apply               Move them to quarantine
   quarantine list           Show the files in quarantine
   quarantine restore FILE...

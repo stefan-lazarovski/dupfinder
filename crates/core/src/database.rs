@@ -10,7 +10,7 @@ use dupfinder_platform::{path_from_bytes, path_to_bytes};
 use rusqlite::{Connection, params};
 
 use crate::group::Hash;
-use crate::{Error, Kind, Problem, Report, SoundMatch};
+use crate::{Error, Kind, Problem, ProblemKind, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
 const VERSION: i64 = 6;
@@ -187,7 +187,8 @@ pub struct LoggedMove {
     pub batch: i64,
     pub original: PathBuf,
     pub quarantined: PathBuf,
-    pub kept: PathBuf,
+    /// The copy that stayed. `None` for an empty file, which needs no copy.
+    pub kept: Option<PathBuf>,
     pub size: u64,
     pub file_hash: Hash,
     pub state: MoveState,
@@ -554,6 +555,17 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The files that were empty in the last scan, ordered by path.
+    pub(crate) fn empty_files(&self) -> Result<Vec<PathBuf>, Error> {
+        let mut query = self
+            .0
+            .prepare("SELECT path FROM problems WHERE kind = ?1 ORDER BY path")?;
+        let rows = query.query_map([ProblemKind::Empty.as_str()], |row| {
+            Ok(path_from_bytes(&row.get::<_, Vec<u8>>(0)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// What the last scan looked for.
     pub fn last_kind(&self) -> Result<Kind, Error> {
         let query = "SELECT kind FROM last_scan";
@@ -618,7 +630,7 @@ impl Database {
                 batch: row.get(1)?,
                 original: path(row.get(2)?),
                 quarantined: path(row.get(3)?),
-                kept: path(row.get(4)?),
+                kept: Some(path(row.get(4)?)).filter(|kept| !kept.as_os_str().is_empty()),
                 size: row.get::<_, i64>(5)? as u64,
                 file_hash: row.get(6)?,
                 state: state.ok_or_else(unknown)?,
@@ -638,7 +650,7 @@ impl Database {
                 entry.batch,
                 path_to_bytes(&entry.original),
                 path_to_bytes(&entry.quarantined),
-                path_to_bytes(&entry.kept),
+                path_to_bytes(entry.kept.as_deref().unwrap_or(Path::new(""))),
                 entry.size as i64,
                 entry.file_hash,
                 entry.state.as_str(),

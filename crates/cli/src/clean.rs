@@ -10,9 +10,17 @@ use crate::{Args, Result, print};
 
 pub fn clean(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Result<ExitCode> {
     let apply = args.flag("--apply");
+    let empty = args.flag("--empty");
     let remove = args.values("--remove")?;
     args.none()?;
-    let plan = cleanup::plan(database, (!remove.is_empty()).then_some(remove.as_slice()))?;
+    if empty && !remove.is_empty() {
+        return Err("use either --empty or --remove".into());
+    }
+    let plan = if empty {
+        cleanup::plan_empty(database)?
+    } else {
+        cleanup::plan(database, (!remove.is_empty()).then_some(remove.as_slice()))?
+    };
     if !apply {
         print(&describe(&plan))?;
         return Ok(ExitCode::SUCCESS);
@@ -97,7 +105,10 @@ fn list(database: &Database) -> Result<String> {
     let mut text = String::new();
     for entry in &entries {
         text += &format!("{}\n", display_path(&entry.original));
-        text += &format!("    kept: {}\n", display_path(&entry.kept));
+        text += &match &entry.kept {
+            Some(kept) => format!("    kept: {}\n", display_path(kept)),
+            None => "    empty file\n".to_owned(),
+        };
     }
     let bytes = entries.iter().map(|entry| entry.size).sum();
     text += &format!(
@@ -146,6 +157,9 @@ fn describe(plan: &Plan) -> String {
         text += &format!("keep  {}\n", display_path(&planned.keep));
         text += &format!("      {level}; kept because {}\n\n", planned.reason);
     }
+    for path in &plan.empty {
+        text += &format!("move  {}\n      the file is empty\n\n", display_path(path));
+    }
     if !plan.suggestions.is_empty() {
         text += &format!(
             "Likely the same {what}. {check} first, then use --remove FILE to move one:\n"
@@ -163,10 +177,10 @@ fn describe(plan: &Plan) -> String {
     let bytes = plan.moves.iter().map(|planned| planned.size).sum();
     text += &format!(
         "{} files would be moved to quarantine, {}. Nothing was changed.",
-        plan.moves.len(),
+        plan.moves.len() + plan.empty.len(),
         megabytes(bytes)
     );
-    if !plan.moves.is_empty() {
+    if !plan.moves.is_empty() || !plan.empty.is_empty() {
         text += "\nTo move them, run the same command with --apply";
     }
     text

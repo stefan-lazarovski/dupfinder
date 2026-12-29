@@ -1,10 +1,10 @@
 //! Turns the last scan and the suggested cleanup into rows for the window.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use dupfinder_core::cleanup::Plan;
-use dupfinder_core::{Details, Kind, Level, Report, display_path};
+use dupfinder_core::{Details, Kind, Level, ProblemKind, Report, display_path};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -62,6 +62,8 @@ pub struct Better {
 pub struct ProblemRow {
     pub path: String,
     pub detail: String,
+    /// Whether it is an empty file that can be moved to quarantine.
+    pub empty: bool,
 }
 
 /// Gives each file an id. Ids are never used again for another file, so an outdated window
@@ -101,7 +103,8 @@ impl Ids {
     }
 }
 
-pub fn build(report: &Report, plan: &Plan, ids: &Ids) -> Results {
+/// `empty` is the plan for the empty files.
+pub fn build(report: &Report, plan: &Plan, empty: &Plan, ids: &Ids) -> Results {
     let mut builder = Builder {
         kind: report.kind,
         ids,
@@ -146,9 +149,26 @@ pub fn build(report: &Report, plan: &Plan, ids: &Ids) -> Results {
         })
         .collect();
     groups.extend(possible);
-    let problems = report.problems.iter().map(|problem| ProblemRow {
-        path: display_path(&problem.path),
-        detail: problem.detail.clone(),
+    let removable: HashSet<&PathBuf> = empty.empty.iter().collect();
+    let left_alone: HashMap<&PathBuf, &str> = empty
+        .skipped
+        .iter()
+        .map(|skipped| (&skipped.path, skipped.reason.as_str()))
+        .collect();
+    let problems = report.problems.iter().filter_map(|problem| {
+        let row = |detail, empty| ProblemRow {
+            path: display_path(&problem.path),
+            detail,
+            empty,
+        };
+        let detail = &problem.detail;
+        if problem.kind != ProblemKind::Empty || removable.contains(&problem.path) {
+            let empty = problem.kind == ProblemKind::Empty;
+            return Some(row(detail.clone(), empty));
+        }
+        // Otherwise it is gone, for example after a cleanup.
+        let reason = left_alone.get(&problem.path)?;
+        Some(row(format!("{detail} ({reason})"), false))
     });
     Results {
         groups,
