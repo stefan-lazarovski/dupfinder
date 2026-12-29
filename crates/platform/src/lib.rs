@@ -33,12 +33,13 @@ pub use imp::{
 };
 
 #[cfg(windows)]
+mod explorer;
+
+#[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
 
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -100,8 +101,10 @@ mod imp {
         Ok(())
     }
 
-    /// Opens Explorer with the file selected.
+    /// Selects the file in Explorer. The window opened for the previous file is used again.
     pub fn show_in_folder(path: &Path) -> io::Result<()> {
+        // For a missing file, Explorer would show an unrelated folder.
+        path.symlink_metadata()?;
         // Explorer does not know the prefix for long paths.
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         let prefix = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
@@ -111,13 +114,7 @@ mod imp {
             let rest = wide.strip_prefix(&prefix(r"\\?\")[..]);
             rest.unwrap_or(&wide).to_vec()
         };
-        // Explorer reads its arguments in its own way: the quotes go around the path only. A
-        // path cannot contain quotes itself.
-        let mut argument = OsString::from("/select,\"");
-        argument.push(OsString::from_wide(&plain));
-        argument.push("\"");
-        Command::new("explorer.exe").raw_arg(argument).spawn()?;
-        Ok(())
+        crate::explorer::show(plain)
     }
 
     pub fn file_id(file: &File) -> io::Result<FileId> {
