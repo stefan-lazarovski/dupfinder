@@ -1,0 +1,97 @@
+//! Finds duplicate MP3s. Nothing in here changes a scanned file.
+
+mod database;
+mod discover;
+mod group;
+mod scan;
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+pub use database::Database;
+pub use group::{Group, IdenticalSet, Level, PhysicalFile};
+pub use scan::{Options, Outcome, Progress, Report, scan};
+
+#[derive(Debug)]
+pub enum Error {
+    /// A chosen folder or the database folder cannot be used.
+    Folder(PathBuf, io::Error),
+    Database(rusqlite::Error),
+    /// The database was made by a newer version of the app.
+    NewerDatabase,
+    Threads(rayon::ThreadPoolBuildError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Folder(path, e) => write!(f, "{}: {e}", display_path(path)),
+            Self::Database(e) => write!(f, "database: {e}"),
+            Self::NewerDatabase => {
+                f.write_str("the database was made by a newer version of this app")
+            }
+            Self::Threads(e) => write!(f, "could not start the scan: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+/// Why a file was left out of the matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProblemKind {
+    Empty,
+    /// Not an MP3, or too damaged to be read as one.
+    Invalid,
+    Unreadable,
+    /// Changed while it was being read.
+    Changed,
+    /// Only stored in the cloud. Reading it would download it.
+    OnlineOnly,
+}
+
+impl ProblemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Invalid => "invalid",
+            Self::Unreadable => "unreadable",
+            Self::Changed => "changed",
+            Self::OnlineOnly => "online_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub path: PathBuf,
+    pub kind: ProblemKind,
+    pub detail: String,
+}
+
+impl Problem {
+    fn new(path: impl Into<PathBuf>, kind: ProblemKind, detail: impl fmt::Display) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// A path for people to read, without the `\\?\` prefix Windows uses for long paths.
+pub fn display_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    }
+}

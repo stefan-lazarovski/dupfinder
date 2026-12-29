@@ -1,5 +1,5 @@
 # 002: Read-only scanner
-Status: approved
+Status: done
 
 ## Goal
 `dupfinder scan <folder>...` finds Identical and Same audio MP3s, prints the groups with reasons,
@@ -30,24 +30,24 @@ and remembers results so that a second scan is fast. It never changes a scanned 
 - `xtask` becomes a library plus a binary, so the core tests can generate the test set.
 
 ## Acceptance criteria
-- [ ] On the test set, every Identical and Same audio pair of valid `.mp3` files is found at the
+- [x] On the test set, every Identical and Same audio pair of valid `.mp3` files is found at the
       right level, and no other pair is reported at either level.
-- [ ] Contents, modified times and the list of files are the same before and after a scan.
-- [ ] Bad files never stop a scan. Empty and random files are reported as problems.
-- [ ] A second scan of an unchanged folder reads no file contents. A changed file is hashed again.
-- [ ] Paths over 260 characters, non-ASCII names and names that are not valid Unicode work.
-- [ ] Overlapping folders and hard links create no false duplicates.
-- [ ] Cancelling stops the scan, and the next scan reuses the finished hashes.
-- [ ] All checks in CLAUDE.md pass.
+- [x] Contents, modified times and the list of files are the same before and after a scan.
+- [x] Bad files never stop a scan. Empty and random files are reported as problems.
+- [x] A second scan of an unchanged folder reads no file contents. A changed file is hashed again.
+- [x] Paths over 260 characters, non-ASCII names and names that are not valid Unicode work.
+- [x] Overlapping folders and hard links create no false duplicates.
+- [x] Cancelling stops the scan, and the next scan reuses the finished hashes.
+- [x] All checks in CLAUDE.md pass.
 
 ## Tasks
-- [ ] `crates/audio`: audio hash, with tests
-- [ ] `crates/core`: file discovery and problem reporting
-- [ ] Database and hash reuse
-- [ ] Parallel scan with progress and cancel
-- [ ] Matching and grouping
-- [ ] `crates/cli`: `scan` with text and `--json` output
-- [ ] Tests for the acceptance criteria
+- [x] `crates/audio`: audio hash, with tests
+- [x] `crates/core`: file discovery and problem reporting
+- [x] Database and hash reuse
+- [x] Parallel scan with progress and cancel
+- [x] Matching and grouping
+- [x] `crates/cli`: `scan` with text and `--json` output
+- [x] Tests for the acceptance criteria
 
 ## Open questions
 1. Where does the database go? Default: `%LOCALAPPDATA%\dupfinder\library.db`, or

@@ -215,7 +215,7 @@ pub fn plan(config: &Config) -> Plan {
     }
 
     let mut rng = Rng::new(config.seed, u64::MAX);
-    let random = (0..8192).flat_map(|_| rng.next().to_le_bytes()).collect();
+    let random = (0..8192).flat_map(|_| rng.bits().to_le_bytes()).collect();
     let junk = vec![
         ("Broken/empty.mp3", "empty", Vec::new()),
         ("Broken/random.mp3", "random-bytes", random),

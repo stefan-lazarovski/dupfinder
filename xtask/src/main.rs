@@ -1,15 +1,9 @@
 //! Developer tasks. Run with `cargo xtask <task>`.
 
-mod mp3;
-mod synth;
-mod tags;
-mod testset;
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
-type Result<T> = std::result::Result<T, Error>;
+use xtask::{Result, testset};
 
 const USAGE: &str = "Usage: cargo xtask testset [--out DIR] [--seed N]
 

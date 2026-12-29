@@ -3,7 +3,8 @@
 use std::io::Cursor;
 use std::num::NonZeroU32;
 
-use mp3lame_encoder::{Bitrate, Builder, DualPcm, FlushNoGap, Mode, Quality, VbrMode};
+pub use mp3lame_encoder::Bitrate;
+use mp3lame_encoder::{Builder, DualPcm, FlushNoGap, Mode, Quality, VbrMode};
 use symphonia::core::errors::Error as DecodeError;
 use symphonia::core::formats::TrackType;
 use symphonia::core::formats::probe::Hint;
@@ -85,7 +86,6 @@ pub fn encode(pcm: &Pcm, encoding: Encoding) -> Result<Vec<u8>> {
 pub struct Decoded {
     pub pcm: Pcm,
     /// MP3 frames without tags or the info frame.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub frames: Vec<u8>,
 }
 
