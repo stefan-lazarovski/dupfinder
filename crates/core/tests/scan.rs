@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
+use dupfinder_core::matching::find_matches;
 use dupfinder_core::{Database, Error, Level, Options, Outcome, ProblemKind, Progress, Report};
-use xtask::synth::{Pcm, Rng};
+use xtask::synth::{Pcm, Rng, Song};
 use xtask::testset::{self, Config, Manifest};
 
 struct TempDir(PathBuf);
@@ -162,9 +163,20 @@ fn check_labels(
         };
         let (a, b) = (full(&pair.a), full(&pair.b));
         let key = if a < b { (a, b) } else { (b, a) };
-        if pair.required {
+        let is_about = |variants: &[&str]| {
+            let mut parts = pair.reason.split(" / ");
+            parts.any(|part| variants.contains(&part))
+        };
+        // Not required one by one, but most of them must be found.
+        let performance = ["live", "remix"].into_iter().find(|v| is_about(&[*v]));
+        let others = ["radio-edit", "extended", "faster", "slower", "truncated"];
+        let both = is_about(&["live"]) && is_about(&["remix"]);
+        let counts_too = performance.is_some() && !both && !is_about(&others);
+        if pair.required || counts_too {
             let name = match label {
-                Level::Possible if pair.reason.contains("radio-edit") => "radio edit",
+                _ if counts_too => performance.unwrap_or_default(),
+                Level::Possible if is_about(&["radio-edit"]) => "radio edit",
+                Level::Possible if is_about(&["faster", "slower"]) => "speed",
                 Level::Possible => "extended",
                 level => level.as_str(),
             };
@@ -182,11 +194,13 @@ fn check_labels(
         );
     }
     println!("required and found: {recall:?}");
-    assert_eq!(recall.len(), 5);
+    assert_eq!(recall.len(), 8);
     for (name, (required, found)) in recall {
         let minimum = match name.as_str() {
             "likely" => 0.98,
-            "radio edit" | "extended" => 0.9,
+            "radio edit" | "extended" | "speed" => 0.9,
+            "live" => 0.8,
+            "remix" => 0.6,
             _ => 1.0,
         };
         let share = found as f32 / required as f32;
@@ -248,6 +262,18 @@ fn matches_are_right_on_unseen_seed_6() {
 #[ignore = "slow: generates and scans a full test set"]
 fn matches_are_right_on_unseen_seed_7() {
     check_test_set(Config::full(7));
+}
+
+#[test]
+#[ignore = "slow: generates and scans a full test set"]
+fn matches_are_right_on_unseen_seed_8() {
+    check_test_set(Config::full(8));
+}
+
+#[test]
+#[ignore = "slow: generates and scans a full test set"]
+fn matches_are_right_on_unseen_seed_9() {
+    check_test_set(Config::full(9));
 }
 
 #[test]
@@ -492,6 +518,36 @@ fn cancelling_keeps_finished_fingerprints() {
 }
 
 #[test]
+fn songs_with_the_same_name_need_the_same_melody() {
+    let dir = TempDir::new();
+    let encode = |song: &Song| {
+        let encoding = xtask::mp3::Encoding::cbr(xtask::mp3::Bitrate::Kbps128);
+        xtask::mp3::encode(&song.render(), encoding).unwrap()
+    };
+    let song = Song::new(Rng::new(1, 0), 40.0);
+    let original = dir.write("Band - Some Song.mp3", &encode(&song));
+    let remix = encode(&song.remix(Rng::new(1, 1)));
+    let named = dir.write("some song (Remix).mp3", &remix);
+    dir.write("Unknown 7.mp3", &encode(&song.live()));
+    let other = Song::new(Rng::new(2, 0), 40.0);
+    dir.write("Some Song (Live).mp3", &encode(&other));
+
+    let report = dir.scan();
+    let possible = &report.possible;
+    let by_melody: Vec<_> = possible.iter().filter(|p| p.error.is_none()).collect();
+    assert_eq!(by_melody.len(), 1, "{possible:?}");
+    let found = by_melody[0];
+    assert_eq!((&found.a, &found.b), (&original, &named));
+    assert_eq!(found.level, Level::Possible);
+    assert!(
+        found.reason.contains("both are called \"some song\""),
+        "{}",
+        found.reason
+    );
+    assert!(report.groups.is_empty());
+}
+
+#[test]
 fn an_old_database_keeps_its_hashes() {
     let dir = TempDir::new();
     let a = dir.write("a.mp3", &mp3(1));
@@ -501,7 +557,7 @@ fn an_old_database_keeps_its_hashes() {
     let path = dir.0.join("data/library.db");
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
+        "DROP TABLE notes; DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
          DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
          ALTER TABLE groups ADD COLUMN audio_hash BLOB; PRAGMA user_version = 1;",
     )
@@ -538,7 +594,9 @@ fn comparing_20_000_songs_takes_under_a_minute() {
     let slices: Vec<&[u32]> = songs.iter().map(Vec::as_slice).collect();
     let started = std::time::Instant::now();
     let never = AtomicBool::new(false);
-    let matches = dupfinder_core::matching::find_matches(&slices, &never, &|| {});
+    // Its own threads, or it would wait for the encoders of other tests.
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let matches = pool.install(|| find_matches(&slices, &never, &|| {}));
     let seconds = started.elapsed().as_secs_f32();
     println!("{seconds:.1} s, {} matches", matches.len());
     assert_eq!(matches.len(), 2000);

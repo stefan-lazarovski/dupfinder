@@ -6,6 +6,7 @@ use rusty_chromaprint::{Configuration, Fingerprinter};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatReader, TrackType};
 
+use crate::notes::{LowSong, Notes};
 use crate::{AudioError, convert, open_frames};
 
 /// Raise this when fingerprints are calculated differently.
@@ -19,6 +20,42 @@ const SILENCE: f32 = 0.003;
 
 /// Decodes the whole song and returns its fingerprint, without silence at the ends.
 pub fn fingerprint(file: &File) -> Result<Vec<u32>, AudioError> {
+    fingerprint_and_pass_on(file, |_, _| {})
+}
+
+/// Decodes the song just once for both.
+pub fn fingerprint_and_notes(
+    file: &File,
+) -> Result<(Vec<u32>, Result<Notes, AudioError>), AudioError> {
+    let mut song = LowSong::default();
+    let items = fingerprint_and_pass_on(file, |mono, rate| song.add(mono, rate))?;
+    Ok((items, song.finish()))
+}
+
+fn fingerprint_and_pass_on(
+    file: &File,
+    mut also: impl FnMut(&[f32], u32),
+) -> Result<Vec<u32>, AudioError> {
+    let mut song: Option<Song> = None;
+    decode(file, |mono, rate| {
+        also(mono, rate);
+        match &mut song {
+            Some(song) => song.add(mono),
+            None => song.insert(Song::new(rate)?).add(mono),
+        }
+        Ok(())
+    })?;
+    match song.map(Song::finish) {
+        Some(items) if !items.is_empty() => Ok(items),
+        _ => Err(AudioError::Invalid("too short or silent")),
+    }
+}
+
+/// Decodes the whole song, and passes it on in parts, as mono, with the sample rate.
+pub fn decode(
+    file: &File,
+    mut handle: impl FnMut(&[f32], u32) -> Result<(), AudioError>,
+) -> Result<(), AudioError> {
     let mut reader = open_frames(file)?;
     let mut decoder = reader
         .default_track(TrackType::Audio)
@@ -30,8 +67,9 @@ pub fn fingerprint(file: &File) -> Result<Vec<u32>, AudioError> {
         })
         .ok_or(AudioError::Invalid("the audio format is not supported"))?;
 
-    let mut song: Option<Song> = None;
+    let mut song_rate = None;
     let mut samples: Vec<f32> = Vec::new();
+    let mut mono: Vec<f32> = Vec::new();
     let (mut good, mut bad) = (0u32, 0u32);
     while let Some(packet) = reader.next_packet().map_err(convert)? {
         let audio = match decoder.decode(&packet) {
@@ -45,31 +83,26 @@ pub fn fingerprint(file: &File) -> Result<Vec<u32>, AudioError> {
         };
         let rate = audio.spec().rate();
         let channels = audio.spec().channels().count().max(1);
-        let song = match &mut song {
-            Some(song) => song,
-            None => song.insert(Song::new(rate)?),
-        };
-        if rate != song.rate {
+        if rate != *song_rate.get_or_insert(rate) {
             bad += 1;
             continue;
         }
         good += 1;
         samples.resize(audio.samples_interleaved(), 0.0);
         audio.copy_to_slice_interleaved(&mut samples);
-        song.add(&samples, channels);
+        mono.clear();
+        let frames = samples.chunks_exact(channels);
+        mono.extend(frames.map(|frame| frame.iter().sum::<f32>() / channels as f32));
+        handle(&mono, rate)?;
     }
     if bad > good {
         return Err(AudioError::Invalid("most of the audio is damaged"));
     }
-    match song.map(Song::finish) {
-        Some(items) if !items.is_empty() => Ok(items),
-        _ => Err(AudioError::Invalid("too short or silent")),
-    }
+    Ok(())
 }
 
 /// Feeds a song to the fingerprinter as mono, leaving out silence at the ends.
 struct Song {
-    rate: u32,
     printer: Fingerprinter,
     started: bool,
     /// Silence that only counts if something louder follows.
@@ -83,18 +116,16 @@ impl Song {
             .start(rate, 1)
             .map_err(|_| AudioError::Invalid("the sample rate is not supported"))?;
         Ok(Self {
-            rate,
             printer,
             started: false,
             held_back: Vec::new(),
         })
     }
 
-    fn add(&mut self, samples: &[f32], channels: usize) {
-        let mut mono = Vec::with_capacity(samples.len() / channels);
+    fn add(&mut self, samples: &[f32]) {
+        let mut mono = Vec::with_capacity(samples.len());
         let mut loud_end = 0;
-        for frame in samples.chunks_exact(channels) {
-            let sample = frame.iter().sum::<f32>() / channels as f32;
+        for sample in samples {
             let loud = sample.abs() > SILENCE;
             self.started |= loud;
             if self.started {

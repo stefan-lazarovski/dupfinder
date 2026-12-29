@@ -5,12 +5,12 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use dupfinder_audio::{Comparison, ITEM_SECS, fingerprint};
+use dupfinder_audio::{Comparison, ITEM_SECS, Notes, compare_notes, fingerprint, notes};
 use dupfinder_core::matching::find_matches;
 use rayon::prelude::*;
 
 use crate::Result;
-use crate::testset::{self, Config, Level};
+use crate::testset::{self, Config, FileEntry, Level};
 
 #[derive(Default)]
 struct Scores {
@@ -71,6 +71,7 @@ fn print_row(name: &str, scores: &mut Scores) {
 /// Scores the generated test set for each seed.
 pub fn generated(folder: &Path, seeds: &[u64]) -> Result<()> {
     let mut rows: BTreeMap<String, Scores> = BTreeMap::new();
+    let mut melodies: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
     for &seed in seeds {
         let folder = folder.join(format!("seed-{seed}"));
         let manifest = match fs::read(folder.join("manifest.json")) {
@@ -83,6 +84,11 @@ pub fn generated(folder: &Path, seeds: &[u64]) -> Result<()> {
             .map(|file| Ok(fingerprint(&File::open(folder.join(&file.path))?)?))
             .collect::<Result<Vec<_>>>()?;
         let found = matches(&prints);
+        for (name, aligned, melody) in compare_melodies(&folder, &files)? {
+            let row = melodies.entry(name).or_default();
+            row.0.push(aligned);
+            row.1.push(melody);
+        }
 
         let position: HashMap<_, _> = files
             .iter()
@@ -128,8 +134,57 @@ pub fn generated(folder: &Path, seeds: &[u64]) -> Result<()> {
     for (name, scores) in &mut rows {
         print_row(name, scores);
     }
+    println!(
+        "\n{:<34}{:>6}  {:<26}melody",
+        "notes against the reference", "pairs", "aligned"
+    );
+    for (name, (aligned, melody)) in &mut melodies {
+        let (aligned_text, melody_text) = (spread(aligned, 2), spread(melody, 2));
+        println!(
+            "{name:<34}{:>6}  {aligned_text:<26}{melody_text}",
+            aligned.len()
+        );
+    }
     Ok(())
 }
+
+/// Compares the notes of each reference file with other versions and other songs. Returns the
+/// kind of pair, the aligned share and the melody.
+fn compare_melodies(folder: &Path, files: &[&FileEntry]) -> Result<Vec<(String, f32, f32)>> {
+    let kinds = ["reference", "faster", "slower", "live", "remix"];
+    let wanted: Vec<(&FileEntry, Notes)> = files
+        .par_iter()
+        .filter(|file| kinds.contains(&file.variant.as_str()) || file.variant.starts_with("same-"))
+        .map(|file| Ok((*file, notes(&File::open(folder.join(&file.path))?)?)))
+        .collect::<Result<_>>()?;
+    let references: Vec<_> = wanted
+        .iter()
+        .filter(|(file, _)| file.variant == "reference")
+        .collect();
+    let compare = |(a, notes_a): &&(&FileEntry, Notes)| {
+        let mut rows = Vec::new();
+        for (b, notes_b) in &wanted {
+            if a.path == b.path {
+                continue;
+            }
+            let song = |file: &FileEntry| file.song.clone().unwrap_or_default();
+            let kind = if song(a) == song(b) {
+                format!("Same: {}", b.variant)
+            } else if b.variant.starts_with("same-") && song(b).starts_with(&song(a)) {
+                format!("Other: {}", b.variant)
+            } else {
+                "Other: unrelated".into()
+            };
+            let found = compare_notes(notes_a, notes_b);
+            rows.push((kind, found.aligned, found.melody));
+        }
+        rows
+    };
+    Ok(references.par_iter().flat_map_iter(compare).collect())
+}
+
+/// Pairs of real songs with a smaller aligned share are not listed.
+const LISTED_SHARE: f32 = 0.25;
 
 /// Lists every match between real songs. Files in the same subfolder are the same song.
 pub fn real(folder: &Path) -> Result<()> {
@@ -177,6 +232,38 @@ pub fn real(folder: &Path) -> Result<()> {
             score.shorter_share,
             name(a),
             name(b)
+        );
+    }
+
+    let melodies: Vec<Option<Notes>> = songs
+        .par_iter()
+        .map(|(_, path)| notes(&File::open(path).ok()?).ok())
+        .collect();
+    let pairs: Vec<(usize, usize)> = (0..songs.len())
+        .flat_map(|a| (a + 1..songs.len()).map(move |b| (a, b)))
+        .collect();
+    let mut rows: Vec<_> = pairs
+        .par_iter()
+        .filter_map(|&(a, b)| {
+            let found = compare_notes(melodies[a].as_ref()?, melodies[b].as_ref()?);
+            Some((a, b, found))
+        })
+        .collect();
+    rows.sort_by(|x, y| y.2.aligned.total_cmp(&x.2.aligned));
+    println!(
+        "\nnotes of all {} pairs\naligned  melody  matched  speed",
+        rows.len()
+    );
+    for (a, b, found) in rows.iter().filter(|row| row.2.aligned >= LISTED_SHARE) {
+        let name = |i: usize| songs[i].1.file_stem().unwrap_or_default().to_string_lossy();
+        println!(
+            "{:>7.2}{:>8.2}{:>8.0}s{:>+6.1}%   {}  <>  {}",
+            found.aligned,
+            found.melody,
+            found.aligned_secs,
+            found.speed.unwrap_or_default() * 100.0,
+            name(*a),
+            name(*b)
         );
     }
     Ok(())

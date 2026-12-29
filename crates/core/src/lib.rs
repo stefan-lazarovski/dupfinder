@@ -6,6 +6,7 @@ mod database;
 mod discover;
 mod group;
 pub mod matching;
+mod names;
 mod recommend;
 mod scan;
 

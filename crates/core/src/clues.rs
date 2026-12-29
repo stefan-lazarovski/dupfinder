@@ -10,7 +10,7 @@ use lofty::file::{FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
 
-const WORDS: [&str; 20] = [
+pub const WORDS: [&str; 20] = [
     "acapella",
     "acoustic",
     "cover",

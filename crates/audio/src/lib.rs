@@ -2,6 +2,7 @@
 
 mod compare;
 mod fingerprint;
+mod notes;
 
 use std::fmt;
 use std::fs::File;
@@ -13,7 +14,8 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::default::formats::MpaReader;
 
 pub use compare::{Comparison, MAX_WINDOW_ERROR, compare};
-pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint};
+pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint, fingerprint_and_notes};
+pub use notes::{NOTES_VERSION, NoteComparison, Notes, compare_notes, notes};
 
 #[derive(Debug)]
 pub enum AudioError {

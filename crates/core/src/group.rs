@@ -82,10 +82,11 @@ pub struct SoundMatch {
     pub a: PathBuf,
     pub b: PathBuf,
     pub level: Level,
-    /// Share of the longer song that matches at one alignment, from 0 to 1.
+    /// Share of the longer song that matches at one alignment, from 0 to 1. For a match by
+    /// melody, the share of the shorter song.
     pub coverage: f32,
-    /// Average number of differing fingerprint bits, out of 32.
-    pub error: f32,
+    /// Average number of differing fingerprint bits, out of 32. `None` for a match by melody.
+    pub error: Option<f32>,
     pub reason: String,
 }
 
@@ -290,7 +291,7 @@ fn describe(sets: &[AudioSet], found: &Match, level: Level, note: &str) -> Sound
         b: sets[found.b].first().path.clone(),
         level,
         coverage: comparison.coverage,
-        error: comparison.error,
+        error: Some(comparison.error),
         reason: what + note,
     }
 }

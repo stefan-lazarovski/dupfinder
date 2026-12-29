@@ -9,15 +9,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
 
-use dupfinder_audio::{AudioError, audio_hash, fingerprint};
+use dupfinder_audio::{
+    AudioError, ITEM_SECS, NoteComparison, audio_hash, compare_notes, fingerprint,
+    fingerprint_and_notes, notes,
+};
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::database::{Entry, Fingerprint, Stamp};
+use crate::database::{Entry, Fingerprint, Stamp, StoredNotes};
 use crate::discover::discover;
 use crate::group::{self, AudioSet, Group, Hash, HashedFile, PhysicalFile, SoundMatch};
-use crate::matching::{Match, find_matches};
-use crate::{Database, Error, Problem, ProblemKind, clues};
+use crate::matching::{MIN_SECS, Match, find_matches, notes_match};
+use crate::names::{self, Names};
+use crate::{Database, Error, Level, Problem, ProblemKind, clues};
 
 /// More readers than this slow hard disks down without helping SSDs much.
 const MAX_THREADS: usize = 8;
@@ -48,7 +52,7 @@ pub struct Report {
     pub files: usize,
     /// How many of them were read. The rest had stored hashes.
     pub files_read: usize,
-    /// How many songs were decoded. The rest had stored fingerprints.
+    /// How many times a song was decoded. The rest had stored fingerprints and notes.
     pub songs_decoded: usize,
     pub groups: Vec<Group>,
     /// Pairs that may be versions of the same song.
@@ -105,17 +109,27 @@ pub fn scan(
     let mut songs_decoded = 0;
     let mut clues = vec![BTreeSet::new(); sets.len()];
     let mut matches = Vec::new();
+    let mut by_melody = Vec::new();
     if !options.fast {
         let songs = scan.fingerprint_songs(database, &sets, &entries, &mut problems)?;
         songs_decoded = songs.decoded;
         matches = scan.compare_songs(&sets, &songs.fingerprints);
         clues = version_clues(&sets, &songs.titles);
+        let pairs = similar_names(&sets, &songs, &matches);
+        let (found, decoded) =
+            scan.compare_melodies(database, &sets, &entries, pairs, &mut problems)?;
+        songs_decoded += decoded;
+        by_melody = found;
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Cancelled);
     }
 
-    let grouped = group::group(sets, &clues, &matches);
+    let mut grouped = group::group(sets, &clues, &matches);
+    grouped.possible.extend(by_melody);
+    grouped
+        .possible
+        .sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let report = Report {
         folders: found.roots,
@@ -136,6 +150,7 @@ pub fn scan(
 struct SongResult {
     titles: Vec<(PathBuf, String)>,
     fingerprint: Option<(Hash, Fingerprint)>,
+    notes: Option<StoredNotes>,
     problems: Vec<Problem>,
 }
 
@@ -248,11 +263,23 @@ impl Scan<'_> {
             })
             .collect();
 
+        // Songs that share a file name probably need their notes later. Taking them now saves
+        // decoding those songs twice.
+        let file_names: Vec<Names> = sets.iter().map(|set| names_of(set, None)).collect();
+        let sharing: HashSet<Hash> = names::similar(&file_names)
+            .into_keys()
+            .flat_map(|(a, b)| [sets[a].audio_hash, sets[b].audio_hash])
+            .collect();
+
         let (mut unsaved_titles, mut unsaved_prints) = (Vec::new(), Vec::new());
+        let mut unsaved_notes = Vec::new();
         self.run(
             &missing,
             |done, total| Progress::Fingerprinting { done, total },
-            |set| listen(set, entries, !stored.contains_key(&set.audio_hash)),
+            |set| {
+                let decode = !stored.contains_key(&set.audio_hash);
+                listen(set, entries, decode, sharing.contains(&set.audio_hash))
+            },
             |result| {
                 problems.extend(result.problems);
                 songs.titles.extend(result.titles.iter().cloned());
@@ -261,10 +288,13 @@ impl Scan<'_> {
                     songs.decoded += 1;
                     unsaved_prints.push((hash, fingerprint.clone()));
                     songs.fingerprints.insert(hash, fingerprint);
+                    unsaved_notes.extend(result.notes.map(|notes| (hash, notes)));
                 }
                 if unsaved_titles.len() + unsaved_prints.len() >= BATCH {
                     database.save_titles(&unsaved_titles)?;
                     database.save_fingerprints(&unsaved_prints)?;
+                    database.save_notes(&unsaved_notes)?;
+                    unsaved_notes.clear();
                     unsaved_titles.clear();
                     unsaved_prints.clear();
                 }
@@ -273,6 +303,7 @@ impl Scan<'_> {
         )?;
         database.save_titles(&unsaved_titles)?;
         database.save_fingerprints(&unsaved_prints)?;
+        database.save_notes(&unsaved_notes)?;
         songs.fingerprints.extend(stored);
 
         for set in sets {
@@ -314,6 +345,150 @@ impl Scan<'_> {
         }
         matches
     }
+
+    /// Compares the notes of songs with similar names. Returns Possible matches, and how many
+    /// songs had to be decoded.
+    fn compare_melodies(
+        &self,
+        database: &mut Database,
+        sets: &[AudioSet],
+        entries: &HashMap<PathBuf, Entry>,
+        pairs: Vec<SimilarNames>,
+        problems: &mut Vec<Problem>,
+    ) -> Result<(Vec<SoundMatch>, usize), Error> {
+        let wanted: BTreeSet<usize> = pairs.iter().flat_map(|pair| [pair.a, pair.b]).collect();
+        let hashes = wanted.iter().map(|&set| sets[set].audio_hash).collect();
+        let mut stored = database.notes(&hashes)?;
+        let missing: Vec<&AudioSet> = wanted
+            .iter()
+            .map(|&set| &sets[set])
+            .filter(|set| !stored.contains_key(&set.audio_hash))
+            .collect();
+        let mut decoded = 0;
+        let mut unsaved = Vec::new();
+        self.run(
+            &missing,
+            |done, total| Progress::Fingerprinting { done, total },
+            |set| (set.audio_hash, read_notes(set, entries)),
+            |(hash, result)| {
+                match result {
+                    Ok(notes) => {
+                        decoded += 1;
+                        stored.insert(hash, notes.clone());
+                        unsaved.push((hash, notes));
+                    }
+                    Err(problem) => problems.push(problem),
+                }
+                if unsaved.len() >= BATCH {
+                    database.save_notes(&unsaved)?;
+                    unsaved.clear();
+                }
+                Ok(())
+            },
+        )?;
+        database.save_notes(&unsaved)?;
+
+        let mut found = Vec::new();
+        self.run(
+            &pairs,
+            |done, total| Progress::Comparing { done, total },
+            |pair| {
+                let notes = |set: usize| stored.get(&sets[set].audio_hash)?.as_ref().ok();
+                let comparison = compare_notes(notes(pair.a)?, notes(pair.b)?);
+                notes_match(&comparison).then(|| melody_match(sets, pair, &comparison))
+            },
+            |result| {
+                found.extend(result);
+                Ok(())
+            },
+        )?;
+        Ok((found, decoded))
+    }
+}
+
+/// Two songs, as positions in the list of audio sets, and the title they share.
+struct SimilarNames {
+    a: usize,
+    b: usize,
+    title: String,
+}
+
+fn names_of(set: &AudioSet, titles: Option<&HashMap<PathBuf, String>>) -> Names {
+    let mut names = Names::default();
+    for file in set.files() {
+        for path in std::iter::once(&file.path).chain(&file.other_names) {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            names.files.push(name.into_owned());
+        }
+        if let Some(title) = titles.and_then(|titles| titles.get(&file.path)) {
+            names.titles.extend(title.lines().map(str::to_owned));
+        }
+    }
+    names
+}
+
+/// Finds songs with similar names that do not match yet.
+fn similar_names(sets: &[AudioSet], songs: &Songs, matches: &[Match]) -> Vec<SimilarNames> {
+    let names: Vec<Names> = sets
+        .iter()
+        .map(|set| names_of(set, Some(&songs.titles)))
+        .collect();
+    let known: HashSet<(usize, usize)> = matches
+        .iter()
+        .filter(|found| found.level().is_some())
+        .map(|found| (found.a.min(found.b), found.a.max(found.b)))
+        .collect();
+    let long_enough = |set: usize| {
+        let print = songs.fingerprints.get(&sets[set].audio_hash);
+        matches!(print, Some(Ok(items)) if items.len() as f32 * ITEM_SECS >= MIN_SECS)
+    };
+    names::similar(&names)
+        .into_iter()
+        .filter(|(pair, _)| !known.contains(pair))
+        .filter(|((a, b), _)| long_enough(*a) && long_enough(*b))
+        .map(|((a, b), title)| SimilarNames { a, b, title })
+        .collect()
+}
+
+fn melody_match(sets: &[AudioSet], pair: &SimilarNames, found: &NoteComparison) -> SoundMatch {
+    let share = (found.aligned * 100.0).floor();
+    let mut reason = format!(
+        "the melody is the same in {share}% of the shorter song, and both are called \"{}\"",
+        pair.title
+    );
+    if let Some(speed) = found.speed {
+        let percent = speed.abs() * 100.0;
+        let direction = if speed > 0.0 { "faster" } else { "slower" };
+        reason += &format!(", but the first plays {percent:.1}% {direction}");
+    }
+    SoundMatch {
+        a: sets[pair.a].first().path.clone(),
+        b: sets[pair.b].first().path.clone(),
+        level: Level::Possible,
+        coverage: found.aligned,
+        error: None,
+        reason,
+    }
+}
+
+/// Decodes the first file of a set again, to get its notes.
+fn read_notes(set: &AudioSet, entries: &HashMap<PathBuf, Entry>) -> Result<StoredNotes, Problem> {
+    let path = &set.first().path;
+    let unreadable = |e: io::Error| Problem::new(path, ProblemKind::Unreadable, e);
+    let file = File::open(path).map_err(unreadable)?;
+    let result = catch_unwind(AssertUnwindSafe(|| notes(&file)));
+    let now = file.metadata().and_then(|metadata| stamp(&metadata));
+    // The notes must belong to the file that was hashed.
+    if entries.get(path).map(|entry| entry.stamp) != Some(now.map_err(unreadable)?) {
+        let detail = "the file changed during the scan";
+        return Err(Problem::new(path, ProblemKind::Changed, detail));
+    }
+    match result {
+        Ok(Ok(notes)) => Ok(Ok(notes)),
+        Ok(Err(AudioError::Io(e))) => Err(unreadable(e)),
+        Ok(Err(e @ AudioError::Invalid(_))) => Ok(Err(e.to_string())),
+        Err(_) => Ok(Err("the MP3 decoder failed on this file".to_owned())),
+    }
 }
 
 /// Collects the version clues in all names and titles of each set.
@@ -338,7 +513,13 @@ fn version_clues(
 }
 
 /// Reads the missing titles in a set, and calculates its fingerprint if needed.
-fn listen(set: &AudioSet, entries: &HashMap<PathBuf, Entry>, decode: bool) -> SongResult {
+/// With `with_notes`, it also gets the notes while it decodes.
+fn listen(
+    set: &AudioSet,
+    entries: &HashMap<PathBuf, Entry>,
+    decode: bool,
+    with_notes: bool,
+) -> SongResult {
     let mut result = SongResult::default();
     let first = &set.first().path;
     for file in set.files() {
@@ -353,7 +534,15 @@ fn listen(set: &AudioSet, entries: &HashMap<PathBuf, Entry>, decode: bool) -> So
         let read = || -> io::Result<_> {
             let open = File::open(path)?;
             let title = clues::read_title(&open);
-            let print = decode.then(|| catch_unwind(AssertUnwindSafe(|| fingerprint(&open))));
+            let decode_song = || {
+                if with_notes {
+                    let (items, notes) = fingerprint_and_notes(&open)?;
+                    Ok((items, Some(notes)))
+                } else {
+                    Ok((fingerprint(&open)?, None))
+                }
+            };
+            let print = decode.then(|| catch_unwind(AssertUnwindSafe(decode_song)));
             // The results must belong to the file that was hashed.
             Ok((title, print, stamp(&open.metadata()?)? == entry.stamp))
         };
@@ -374,7 +563,10 @@ fn listen(set: &AudioSet, entries: &HashMap<PathBuf, Entry>, decode: bool) -> So
         result.titles.push((path.clone(), title));
         let fingerprint = match print {
             None => continue,
-            Some(Ok(Ok(items))) => Ok(items),
+            Some(Ok(Ok((items, notes)))) => {
+                result.notes = notes.map(|notes| notes.map_err(|e| e.to_string()));
+                Ok(items)
+            }
             Some(Ok(Err(AudioError::Io(e)))) => {
                 let problem = Problem::new(path, ProblemKind::Unreadable, e);
                 result.problems.push(problem);

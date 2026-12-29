@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
-use dupfinder_audio::FINGERPRINT_VERSION;
+use dupfinder_audio::{FINGERPRINT_VERSION, NOTES_VERSION, Notes};
 use dupfinder_platform::{path_from_bytes, path_to_bytes};
 use rusqlite::{Connection, params};
 
@@ -12,7 +12,7 @@ use crate::group::Hash;
 use crate::{Error, Problem, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -77,6 +77,27 @@ CREATE TABLE matches (
     level    TEXT NOT NULL,
     coverage REAL NOT NULL,
     error    REAL NOT NULL,
+    reason   TEXT NOT NULL
+);
+";
+
+const UPGRADE_TO_4: &str = "
+CREATE TABLE notes (
+    audio_hash BLOB PRIMARY KEY,
+    version    INTEGER NOT NULL, -- how they were calculated
+    notes      BLOB,             -- NULL if the audio cannot be used
+    invalid    TEXT              -- the reason, if notes is NULL
+);
+
+-- Results of the last scan. The next scan fills these again.
+DROP TABLE matches;
+CREATE TABLE matches (
+    path_a   BLOB NOT NULL,
+    path_b   BLOB NOT NULL,
+    group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE, -- NULL for Possible
+    level    TEXT NOT NULL,
+    coverage REAL NOT NULL,
+    error    REAL, -- NULL for a match by melody
     reason   TEXT NOT NULL
 );
 ";
@@ -177,6 +198,9 @@ pub struct Entry {
 /// A fingerprint, or the reason there is none.
 pub type Fingerprint = Result<Vec<u32>, String>;
 
+/// Notes, or the reason there are none.
+pub type StoredNotes = Result<Notes, String>;
+
 /// Only one program at a time can have it open. Otherwise `cleanup::recover` in a second program
 /// could settle a move that the first one is still making.
 pub struct Database(
@@ -224,7 +248,10 @@ impl Database {
             if version < 2 {
                 transaction.execute_batch(UPGRADE_TO_2)?;
             }
-            transaction.execute_batch(UPGRADE_TO_3)?;
+            if version < 3 {
+                transaction.execute_batch(UPGRADE_TO_3)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_4)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -329,6 +356,43 @@ impl Database {
                 let invalid = fingerprint.as_ref().err();
                 insert.execute(params![hash, FINGERPRINT_VERSION, bytes, invalid])?;
             }
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// Loads the stored notes of the given songs.
+    pub(crate) fn notes(
+        &self,
+        wanted: &HashSet<Hash>,
+    ) -> Result<HashMap<Hash, StoredNotes>, Error> {
+        let mut query = self
+            .0
+            .prepare("SELECT notes, invalid FROM notes WHERE audio_hash = ?1 AND version = ?2")?;
+        let mut found = HashMap::new();
+        for &hash in wanted {
+            let mut rows = query.query(params![hash, NOTES_VERSION])?;
+            let Some(row) = rows.next()? else {
+                continue;
+            };
+            match row.get::<_, Option<Vec<u8>>>(0)? {
+                // Unreadable notes are calculated again.
+                Some(bytes) => found.extend(Notes::from_bytes(&bytes).map(|n| (hash, Ok(n)))),
+                None => {
+                    found.insert(hash, Err(row.get(1)?));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn save_notes(&mut self, notes: &[(Hash, StoredNotes)]) -> Result<(), Error> {
+        let transaction = self.0.transaction()?;
+        for (hash, notes) in notes {
+            let bytes = notes.as_ref().ok().map(Notes::to_bytes);
+            transaction.execute(
+                "INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3, ?4)",
+                params![hash, NOTES_VERSION, bytes, notes.as_ref().err()],
+            )?;
         }
         Ok(transaction.commit()?)
     }

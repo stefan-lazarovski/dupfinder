@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dupfinder_audio::{Comparison, ITEM_SECS, compare};
+use dupfinder_audio::{Comparison, ITEM_SECS, NoteComparison, compare};
 use rayon::prelude::*;
 
 use crate::Level;
@@ -26,11 +26,23 @@ const LIKELY_ERROR: f32 = 3.0;
 /// songs with the same chords in 5.5 or more.
 const POSSIBLE_ERROR: f32 = 4.9;
 /// Unrelated real songs shared up to 13 seconds, because one track ran into the next.
-const MIN_SECS: f32 = 15.0;
+pub const MIN_SECS: f32 = 15.0;
 /// Copies matched at least 99% of the longer song. A real copy with a different ending had 92%.
 const LIKELY_COVERAGE: f32 = 0.95;
 /// Unrelated songs shared up to 8% of the shorter one, radio edits at least 77%.
 const POSSIBLE_SHARE: f32 = 0.3;
+
+// For songs with similar names that were compared by their notes.
+/// Unrelated real songs could be aligned for up to 30%, a real remix for 87%.
+const NOTES_ALIGNED: f32 = 0.6;
+/// Tells songs with the same chords apart, which reached 0.69. Most generated remixes have more
+/// than 0.75, but a real one had 0.65 and is missed.
+const NOTES_MELODY: f32 = 0.73;
+
+/// Whether the notes of two songs support a Possible match.
+pub fn notes_match(found: &NoteComparison) -> bool {
+    found.aligned >= NOTES_ALIGNED && found.melody >= NOTES_MELODY && found.aligned_secs >= MIN_SECS
+}
 
 /// Two songs, as positions in the list of fingerprints, with `a` before `b`.
 #[derive(Clone, Copy, Debug)]

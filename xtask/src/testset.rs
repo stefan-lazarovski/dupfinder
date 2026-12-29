@@ -103,6 +103,8 @@ enum Audio {
     Encode(Encoding),
     Quiet,
     AddedSilence,
+    /// Played faster or slower, as from a turntable. This also changes the pitch.
+    Speed(f64),
     /// Decoded from a 128 kbps MP3 and encoded again.
     Reencode,
     /// Another version of the song.
@@ -193,7 +195,25 @@ pub fn plan(config: &Config) -> Plan {
                 lookalikes.push((songs.len(), reason, lookalike(&id, other, file)));
             }
         }
-        let files = song_files(config, index, &song, &fields, stream(1));
+        let other = Song::new(stream(5), config.target_secs);
+        let label = ["Remix", "Live", "Radio Edit"][index % 3];
+        let file = PlannedFile {
+            path: format!("Unsorted/same-title/{title} ({label}).mp3"),
+            variant: "same-title",
+            level: Level::Identical,
+            audio: Audio::Reference,
+            fields: Fields {
+                title: format!("{title} ({label})"),
+                artist: format!("Namesake {}", index + 1),
+                ..fields.clone()
+            },
+            tagging: ID3V2,
+            damage: None,
+            bad: false,
+        };
+        let reason = "different songs with the same title";
+        lookalikes.push((songs.len(), reason, lookalike(&id, other, file)));
+        let files = song_files(config, index, &song, &fields, [stream(1), stream(6)]);
         songs.push(PlannedSong { id, song, files });
     }
 
@@ -276,7 +296,7 @@ fn song_files(
     index: usize,
     song: &Song,
     fields: &Fields,
-    remix_rng: Rng,
+    [remix_rng, mut speed_rng]: [Rng; 2],
 ) -> Vec<PlannedFile> {
     let Fields { title, artist, .. } = fields;
     let number = index + 1;
@@ -295,6 +315,12 @@ fn song_files(
         let path = format!("Downloads/track{number:02}_{variant}.mp3");
         file(variant, Level::Likely, audio, path)
     };
+    let mut speed = |variant, direction: f64| {
+        let ratio = 1.0 + direction * speed_rng.between(0.01, 0.03);
+        let path = format!("Downloads/track{number:02}_{variant}.mp3");
+        file(variant, Level::Possible, Audio::Speed(ratio), path)
+    };
+    let (faster, slower) = (speed("faster", 1.0), speed("slower", -1.0));
     let version = |variant, label: &str, song: Song| {
         let path = format!("Downloads/{artist} - {title} ({label}).mp3");
         let mut file = file(
@@ -342,6 +368,8 @@ fn song_files(
         rip("quiet", Audio::Quiet),
         rip("silence", Audio::AddedSilence),
         rip("reencode", Audio::Reencode),
+        faster,
+        slower,
         version("radio-edit", "Radio Edit", song.radio_edit()),
         version("extended", "Extended Mix", song.extended()),
         version("live", "Live", song.live()),
@@ -455,6 +483,7 @@ fn write_song(out: &Path, planned: &PlannedSong) -> Result<()> {
             Audio::Encode(encoding) => mp3::encode(&studio, *encoding)?,
             Audio::Quiet => mp3::encode(&map(&studio, |s| s * 0.5), REFERENCE)?,
             Audio::AddedSilence => mp3::encode(&with_silence(&studio), REFERENCE)?,
+            Audio::Speed(ratio) => mp3::encode(&at_speed(&studio, *ratio), REFERENCE)?,
             Audio::Reencode => {
                 let first = mp3::encode(&studio, Encoding::cbr(Bitrate::Kbps128))?;
                 let decoded = mp3::decode(first)?;
@@ -490,6 +519,28 @@ fn with_silence(pcm: &Pcm) -> Pcm {
         rate: pcm.rate,
         left: pad(&pcm.left),
         right: pad(&pcm.right),
+    }
+}
+
+/// Reads the samples faster or slower. A cubic curve gives the values between them.
+fn at_speed(pcm: &Pcm, ratio: f64) -> Pcm {
+    let resample = |channel: &[f32]| {
+        let sample = |i: isize| usize::try_from(i).ok().and_then(|i| channel.get(i));
+        let sample = |i: isize| sample(i).copied().unwrap_or(0.0);
+        let length = (channel.len() as f64 / ratio) as usize;
+        let at = |i: usize| {
+            let place = i as f64 * ratio;
+            let (whole, x) = (place as isize, place.fract() as f32);
+            let [a, b, c, d] = [-1, 0, 1, 2].map(|step| sample(whole + step));
+            let bend = 2.0 * a - 5.0 * b + 4.0 * c - d;
+            b + 0.5 * x * (c - a + x * (bend + x * (3.0 * (b - c) + d - a)))
+        };
+        (0..length).map(at).collect()
+    };
+    Pcm {
+        rate: pcm.rate,
+        left: resample(&pcm.left),
+        right: resample(&pcm.right),
     }
 }
 

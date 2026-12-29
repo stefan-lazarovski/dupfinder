@@ -375,6 +375,19 @@ fn a_crash_at_any_step_loses_nothing() {
 }
 
 #[test]
+fn an_upgrade_keeps_the_undo_log() {
+    let (fixture, _, extra) = two_copies();
+    fixture.apply(&fixture.plan(&[]));
+    // Take the database back to version 3.
+    let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
+    old.execute_batch("DROP TABLE notes; PRAGMA user_version = 3;")
+        .unwrap();
+    drop(old);
+    assert_eq!(fixture.in_quarantine(), 1);
+    assert_eq!(fixture.restore_all().done, [extra]);
+}
+
+#[test]
 fn a_missing_drive_does_not_settle_anything() {
     let (fixture, _, extra) = two_copies();
     let plan = fixture.plan(&[]);
