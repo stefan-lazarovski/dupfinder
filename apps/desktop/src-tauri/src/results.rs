@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use dupfinder_core::cleanup::Plan;
-use dupfinder_core::{Details, Level, Report, display_path};
+use dupfinder_core::{Details, Kind, Level, Report, display_path};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -32,6 +32,10 @@ pub struct FileRow {
     pub seconds: u32,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// For pictures. 0 if unknown.
+    pub width: u32,
+    pub height: u32,
+    pub taken: Option<String>,
     pub protected: bool,
     /// Whether the file is still what the scan saw, so that it counts as a copy that is kept.
     pub available: bool,
@@ -97,6 +101,7 @@ impl Ids {
 
 pub fn build(report: &Report, plan: &Plan, ids: &Ids) -> Results {
     let mut builder = Builder {
+        kind: report.kind,
         ids,
         details: plan.details.iter().map(|d| (d.path.as_path(), d)).collect(),
         notes: HashMap::new(),
@@ -151,6 +156,7 @@ pub fn build(report: &Report, plan: &Plan, ids: &Ids) -> Results {
 }
 
 struct Builder<'a> {
+    kind: Kind,
     ids: &'a Ids,
     details: HashMap<&'a Path, &'a Details>,
     notes: HashMap<&'a Path, &'a str>,
@@ -194,7 +200,7 @@ impl Builder<'_> {
         files.sort_by_key(|file| (file.better.is_some(), !file.suggested));
         Some(GroupRow {
             level: level.as_str(),
-            reason: level.reason().to_owned(),
+            reason: level.reason(self.kind).to_owned(),
             files,
         })
     }
@@ -202,7 +208,7 @@ impl Builder<'_> {
     fn possible_file(&self, path: &Path) -> Option<FileRow> {
         let size = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
         let known = self.details.get(path).copied().cloned();
-        let details = known.unwrap_or_else(|| Details::of_file(path));
+        let details = known.unwrap_or_else(|| Details::of_file(path, self.kind));
         let mut row = self.row(path, size, Some(&details))?;
         row.suggested = false;
         row.better = None;
@@ -227,6 +233,9 @@ impl Builder<'_> {
             seconds: details.map_or(0, |d| d.seconds),
             title: details.and_then(|d| d.title.clone()),
             artist: details.and_then(|d| d.artist.clone()),
+            width: details.map_or(0, |d| d.width),
+            height: details.map_or(0, |d| d.height),
+            taken: details.and_then(|d| d.taken.clone()),
             protected: details.is_some_and(|d| d.protected),
             available: details.is_some(),
             removable: false,

@@ -8,7 +8,7 @@ use dupfinder_audio::ITEM_SECS;
 use dupfinder_platform::file_id;
 
 use crate::matching::Match;
-use crate::{Problem, ProblemKind, clues};
+use crate::{Kind, Problem, ProblemKind, clues};
 
 pub type Hash = [u8; 32];
 
@@ -16,6 +16,7 @@ pub type Hash = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Identical,
+    /// For pictures: the same picture, only its details differ.
     SameAudio,
     Likely,
     Possible,
@@ -31,8 +32,22 @@ impl Level {
         }
     }
 
-    pub fn reason(self) -> &'static str {
+    /// The name to show to the user.
+    pub fn name(self, kind: Kind) -> &'static str {
+        match (self, kind) {
+            (Self::Identical, _) => "Identical",
+            (Self::SameAudio, Kind::Music) => "Same audio",
+            (Self::SameAudio, Kind::Pictures) => "Same picture",
+            (Self::Likely, _) => "Likely",
+            (Self::Possible, _) => "Possible",
+        }
+    }
+
+    pub fn reason(self, kind: Kind) -> &'static str {
         match self {
+            Self::SameAudio if kind == Kind::Pictures => {
+                "the picture is the same, only its camera details or captions differ"
+            }
             Self::Identical => "the files have the same contents",
             Self::SameAudio => "the MP3 audio data is the same, only tags or headers differ",
             Self::Likely => "the whole songs sound the same",
@@ -57,9 +72,11 @@ pub struct IdenticalSet {
     pub files: Vec<PhysicalFile>,
 }
 
-/// Files with the same audio. Files in the same set are Identical, others are Same audio.
+/// Files with the same audio, or the same picture. Files in the same set are Identical, others
+/// are Same audio.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSet {
+    /// For pictures, the hash of the picture without its details.
     pub audio_hash: Hash,
     pub sets: Vec<IdenticalSet>,
 }

@@ -19,7 +19,7 @@ use crate::discover::QUARANTINE;
 use crate::group::Hash;
 use crate::recommend::{self, Details};
 use crate::scan::{hash_contents, stamp};
-use crate::{Database, Error, Level, display_path};
+use crate::{Database, Error, Kind, Level, display_path};
 
 /// A file to move, and the copy that makes it unnecessary.
 #[derive(Clone, Debug)]
@@ -61,6 +61,8 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
+    /// What the last scan looked for.
+    pub kind: Kind,
     pub moves: Vec<PlannedMove>,
     pub skipped: Vec<Skipped>,
     pub suggestions: Vec<Suggestion>,
@@ -84,12 +86,17 @@ struct Candidate {
 
 /// Plans a cleanup from the last scan, without changing anything.
 ///
-/// `None` selects the extra Identical and Same audio files. Otherwise this selects just the files
+/// `None` selects the extra Identical and Same audio files, without pictures that another file
+/// belongs to. Otherwise this selects just the files
 /// in `remove`, which can also be Likely matches.
 pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Error> {
-    let mut plan = Plan::default();
+    let kind = database.last_kind()?;
+    let mut plan = Plan {
+        kind,
+        ..Plan::default()
+    };
     let mut groups: BTreeMap<i64, Vec<Candidate>> = BTreeMap::new();
-    for candidate in candidates(database, &mut plan.skipped)? {
+    for candidate in candidates(database, kind, &mut plan.skipped)? {
         plan.details.push(candidate.details.clone());
         let group = groups.entry(candidate.file.group).or_default();
         group.push(candidate);
@@ -134,7 +141,11 @@ pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Err
     Ok(plan)
 }
 
-fn candidates(database: &Database, skipped: &mut Vec<Skipped>) -> Result<Vec<Candidate>, Error> {
+fn candidates(
+    database: &Database,
+    kind: Kind,
+    skipped: &mut Vec<Skipped>,
+) -> Result<Vec<Candidate>, Error> {
     let protected = database.protected_folders()?;
     let entries = database.entries()?;
     let checked: Vec<Result<Candidate, Option<Skipped>>> = database
@@ -152,6 +163,7 @@ fn candidates(database: &Database, skipped: &mut Vec<Skipped>) -> Result<Vec<Can
                 Ok(now) if known == Some(now) => Ok(Candidate {
                     details: Details::read(
                         &file.path,
+                        kind,
                         is_protected(&file.path, &protected),
                         now.modified_ns,
                     ),
@@ -209,9 +221,16 @@ fn select_extras(group: &[Candidate], plan: &mut Plan) {
         };
         kept.push(keep);
         for file in files {
-            if file.file.path != keep.file.path {
-                add_move(file, &[keep], plan);
+            if file.file.path == keep.file.path {
+                continue;
             }
+            if file.details.companion && !file.details.protected {
+                // Moving only one of them would tear them apart.
+                let reason = "another file belongs to it (a video or edits), so decide yourself";
+                plan.skipped.push(Skipped::new(&file.file.path, reason));
+                continue;
+            }
+            add_move(file, &[keep], plan);
         }
     }
     if let (Some(keep), true) = (best(&kept, false), kept.len() > 1) {
@@ -265,7 +284,7 @@ pub fn apply(
     progress: &dyn Fn(usize, usize),
 ) -> Result<Changes, Error> {
     let protected = database.protected_folders()?;
-    let folders = database.scanned_folders()?;
+    let folders = database.scanned_folders(plan.kind)?;
     let batch = database.next_batch()?;
     let mut changes = Changes::default();
     let leaving: HashSet<&PathBuf> = plan.moves.iter().map(|planned| &planned.path).collect();

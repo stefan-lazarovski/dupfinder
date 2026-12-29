@@ -37,6 +37,11 @@ fn pick_folders(app: &AppHandle, window: &WebviewWindow, title: &str) -> Vec<Pat
 }
 
 #[tauri::command(async)]
+fn set_kind(session: State<Session>, kind: String) -> Result<Vec<String>> {
+    session.set_kind(&kind)
+}
+
+#[tauri::command(async)]
 fn add_folders(app: AppHandle, window: WebviewWindow, session: State<Session>) -> Vec<String> {
     session.add_folders(pick_folders(&app, &window, "Choose folders to scan"))
 }
@@ -97,15 +102,37 @@ fn show_in_folder(session: State<Session>, id: usize) -> Result<()> {
     dupfinder_platform::show_in_folder(&path).map_err(|e| e.to_string())
 }
 
+fn failed(status: StatusCode) -> Response<Vec<u8>> {
+    let mut response = Response::new(Vec::new());
+    *response.status_mut() = status;
+    response
+}
+
+fn requested_file(session: &Session, request: &Request<Vec<u8>>) -> Option<PathBuf> {
+    let id = request.uri().path().trim_start_matches('/').parse().ok()?;
+    session.file(id)
+}
+
+/// Answers the requests of the previews for `picture://localhost/<file id>`.
+fn serve_picture(session: &Session, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let path = requested_file(session, request);
+    let bytes = path.and_then(|path| media::read_picture(&path).ok().flatten());
+    let Some(bytes) = bytes else {
+        return failed(StatusCode::NOT_FOUND);
+    };
+    let Some(kind) = media::picture_type(&bytes) else {
+        return failed(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(bytes)
+        .unwrap_or_else(|_| failed(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
 /// Answers the player's requests for `music://localhost/<file id>`.
 fn serve_music(session: &Session, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let failed = |status| {
-        let mut response = Response::new(Vec::new());
-        *response.status_mut() = status;
-        response
-    };
-    let id = request.uri().path().trim_start_matches('/').parse().ok();
-    let Some(path) = id.and_then(|id| session.file(id)) else {
+    let Some(path) = requested_file(session, request) else {
         return failed(StatusCode::NOT_FOUND);
     };
     let range = request.headers().get(header::RANGE);
@@ -143,9 +170,16 @@ fn main() -> ExitCode {
                 responder.respond(serve_music(&app.state::<Session>(), &request));
             });
         })
+        .register_asynchronous_uri_scheme_protocol("picture", |context, request, responder| {
+            let app = context.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(serve_picture(&app.state::<Session>(), &request));
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             start,
             cancel,
+            set_kind,
             add_folders,
             remove_folder,
             scan,

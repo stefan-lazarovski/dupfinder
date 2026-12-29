@@ -743,6 +743,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "dupfinder-audio",
+ "dupfinder-image",
  "dupfinder-platform",
  "lofty",
  "rayon",
@@ -762,6 +763,14 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "xtask",
+]
+
+[[package]]
+name = "dupfinder-image"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "xtask",
 ]
 

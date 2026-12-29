@@ -1,7 +1,7 @@
 //! Turns scan results into text and JSON.
 
 use dupfinder_core::{
-    AudioSet, Group, Level, PhysicalFile, Problem, Report, SoundMatch, display_path,
+    AudioSet, Group, Kind, PhysicalFile, Problem, Report, SoundMatch, display_path,
 };
 use serde_json::{Value, json};
 
@@ -12,17 +12,18 @@ pub fn to_text(report: &Report) -> String {
         out.push('\n');
     };
     if !report.groups.is_empty() {
-        line("In brackets: same number = same audio, same letter too = same contents.\n".into());
+        let what = match report.kind {
+            Kind::Music => "audio",
+            Kind::Pictures => "picture",
+        };
+        line(format!(
+            "In brackets: same number = same {what}, same letter too = same contents.\n"
+        ));
     }
     for (number, group) in report.groups.iter().enumerate() {
         let level = group.level();
-        let name = match level {
-            Level::Identical => "Identical",
-            Level::SameAudio => "Same audio",
-            Level::Likely => "Likely",
-            Level::Possible => "Possible",
-        };
-        line(format!("Group {}: {name} ({})", number + 1, level.reason()));
+        let (name, reason) = (level.name(report.kind), level.reason(report.kind));
+        line(format!("Group {}: {name} ({reason})", number + 1));
         for (audio_number, audio) in group.audio.iter().enumerate() {
             for (set_number, set) in audio.sets.iter().enumerate() {
                 let label = format!("{}{}", audio_number + 1, letter(set_number));
@@ -126,8 +127,8 @@ pub fn to_json(report: &Report) -> Value {
     };
     let group = |group: &Group| {
         json!({
-            "level": group.level().as_str(),
-            "reason": group.level().reason(),
+            "level": group.level().name(report.kind).to_lowercase().replace(' ', "_"),
+            "reason": group.level().reason(report.kind),
             "audio": list(&group.audio, audio),
             "matches": list(&group.matches, sound_match),
         })
@@ -140,6 +141,7 @@ pub fn to_json(report: &Report) -> Value {
         })
     };
     json!({
+        "kind": report.kind.as_str(),
         "files": report.files,
         "files_read": report.files_read,
         "songs_decoded": report.songs_decoded,

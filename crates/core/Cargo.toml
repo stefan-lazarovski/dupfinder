@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 blake3 = "1.8.9"
 dupfinder-audio = { version = "0.1.0", path = "../audio" }
+dupfinder-image = { version = "0.1.0", path = "../image" }
 dupfinder-platform = { version = "0.1.0", path = "../platform" }
 lofty = "0.26.0"
 rayon = "1.12.0"

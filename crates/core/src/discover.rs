@@ -1,4 +1,4 @@
-//! Lists the MP3 files below the chosen folders.
+//! Lists the MP3 files or pictures below the chosen folders.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dupfinder_platform::is_online_only;
 
-use crate::{Error, Problem, ProblemKind, Progress};
+use crate::{Error, Kind, Problem, ProblemKind, Progress};
 
 /// Quarantined files are kept in a folder with this name, inside the scanned folder.
 pub const QUARANTINE: &str = ".dupfinder-quarantine";
@@ -48,6 +48,7 @@ fn resolve_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
 /// Returns early, with a partial list, when cancelled.
 pub fn discover(
     roots: &[PathBuf],
+    wanted: Kind,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<Found, Error> {
@@ -60,7 +61,7 @@ pub fn discover(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if let Err(e) = read_folder(&folder, &mut folders, &mut found) {
+        if let Err(e) = read_folder(&folder, wanted, &mut folders, &mut found) {
             let problem = Problem::new(folder, ProblemKind::Unreadable, e);
             found.problems.push(problem);
         }
@@ -74,6 +75,7 @@ pub fn discover(
 
 fn read_folder(
     folder: &Path,
+    wanted: Kind,
     folders: &mut Vec<PathBuf>,
     found: &mut Found,
 ) -> std::io::Result<()> {
@@ -87,7 +89,7 @@ fn read_folder(
             if !name.eq_ignore_ascii_case("$RECYCLE.BIN") && name != QUARANTINE {
                 folders.push(path);
             }
-        } else if kind.is_file() && is_mp3(&path) {
+        } else if kind.is_file() && has_kind(&path, wanted) {
             match entry.metadata() {
                 Ok(metadata) if is_online_only(&metadata) => found.problems.push(Problem::new(
                     path,
@@ -106,7 +108,14 @@ fn read_folder(
     Ok(())
 }
 
-fn is_mp3(path: &Path) -> bool {
+fn has_kind(path: &Path, kind: Kind) -> bool {
+    let extensions: &[&str] = match kind {
+        Kind::Music => &["mp3"],
+        Kind::Pictures => &[
+            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "tif", "tiff", "heic",
+            "heif",
+        ],
+    };
     path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"))
+        .is_some_and(|extension| extensions.iter().any(|e| extension.eq_ignore_ascii_case(e)))
 }

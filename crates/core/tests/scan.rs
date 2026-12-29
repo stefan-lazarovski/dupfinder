@@ -1,13 +1,15 @@
 //! Scans generated files. Never the user's own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use dupfinder_core::matching::find_matches;
-use dupfinder_core::{Database, Error, Level, Options, Outcome, ProblemKind, Progress, Report};
+use dupfinder_core::{
+    Database, Error, Kind, Level, Options, Outcome, ProblemKind, Progress, Report,
+};
 use xtask::synth::{Pcm, Rng, Song};
 use xtask::testset::{self, Config, Manifest};
 
@@ -41,8 +43,23 @@ impl TempDir {
 
     fn scan_with(&self, folders: Vec<PathBuf>, rehash: bool) -> Report {
         let options = Options {
+            kind: Kind::Music,
             folders,
             rehash,
+            fast: false,
+        };
+        let never = AtomicBool::new(false);
+        match dupfinder_core::scan(&mut self.database(), &options, &never, &|_| {}).unwrap() {
+            Outcome::Completed(report) => report,
+            Outcome::Cancelled => panic!("cancelled"),
+        }
+    }
+
+    fn scan_pictures(&self) -> Report {
+        let options = Options {
+            kind: Kind::Pictures,
+            folders: vec![self.music()],
+            rehash: false,
             fast: false,
         };
         let never = AtomicBool::new(false);
@@ -376,6 +393,7 @@ fn cancelling_keeps_finished_work() {
         }
     };
     let options = Options {
+        kind: Kind::Music,
         folders: vec![dir.music()],
         rehash: false,
         fast: false,
@@ -395,6 +413,7 @@ fn cancelling_keeps_finished_work() {
 fn bad_folders_and_newer_databases_are_errors() {
     let dir = TempDir::new();
     let options = Options {
+        kind: Kind::Music,
         folders: vec![dir.music(), dir.music().join("missing")],
         rehash: false,
         fast: false,
@@ -490,6 +509,7 @@ fn fast_scans_decode_nothing_and_full_scans_catch_up() {
     dir.write("a.mp3", &mp3(1));
     dir.write("b.mp3", &with_id3v1(&mp3(1)));
     let options = Options {
+        kind: Kind::Music,
         folders: vec![dir.music()],
         rehash: false,
         fast: true,
@@ -513,6 +533,7 @@ fn cancelling_keeps_finished_fingerprints() {
         dir.write(&format!("{n}.mp3"), &mp3(n));
     }
     let options = Options {
+        kind: Kind::Music,
         folders: vec![dir.music()],
         rehash: false,
         fast: false,
@@ -568,6 +589,93 @@ fn songs_with_the_same_name_need_the_same_melody() {
 }
 
 #[test]
+fn pictures_follow_the_labels() {
+    let dir = TempDir::new();
+    let files = xtask::pictures::generate(1);
+    let mut labels = BTreeMap::new();
+    for file in &files {
+        let path = dir.write(&file.path, &file.bytes);
+        labels.insert(fs::canonicalize(path).unwrap(), file);
+    }
+    let before = snapshot(&dir.music());
+    let report = dir.scan_pictures();
+    assert_eq!(snapshot(&dir.music()), before, "scanning changed a file");
+    assert_eq!(report.files, files.len());
+
+    let found = pairs(&report);
+    let labelled: Vec<_> = labels.iter().collect();
+    for (i, (a, x)) in labelled.iter().enumerate() {
+        for (b, y) in &labelled[i + 1..] {
+            let expected = match (x.picture == y.picture, x.bytes == y.bytes) {
+                (false, _) => None,
+                (true, true) => Some(Level::Identical),
+                (true, false) => Some(Level::SameAudio),
+            };
+            let level = found.get(&((*a).clone(), (*b).clone())).copied();
+            assert_eq!(level, expected, "{} / {}", x.path, y.path);
+        }
+    }
+    let bad: BTreeSet<_> = labels
+        .iter()
+        .filter(|(_, file)| file.kind == xtask::pictures::Kind::Bad)
+        .map(|(path, _)| path.clone())
+        .collect();
+    let reported: BTreeSet<_> = report.problems.iter().map(|p| p.path.clone()).collect();
+    assert_eq!(reported, bad);
+    assert_eq!(dir.scan_pictures().files_read, 0);
+}
+
+#[test]
+fn music_and_pictures_never_mix() {
+    let dir = TempDir::new();
+    dir.write("a.mp3", &mp3(1));
+    dir.write("b.mp3", &mp3(1));
+    let picture = &xtask::pictures::generate(1)[0].bytes;
+    dir.write("a.jpg", picture);
+    dir.write("b.jpg", picture);
+    // The same contents under the name of the other kind.
+    dir.write("c.mp3", picture);
+    let of = |report: &Report| -> Vec<String> {
+        let files = report.groups.iter().flat_map(|group| group.files());
+        let names = files.map(|file| file.path.file_name().unwrap().to_string_lossy().into());
+        names.collect()
+    };
+    let music = dir.scan();
+    assert_eq!(of(&music), ["a.mp3", "b.mp3"]);
+    let pictures = dir.scan_pictures();
+    assert_eq!(of(&pictures), ["a.jpg", "b.jpg"]);
+    assert_eq!(dir.database().last_kind().unwrap(), Kind::Pictures);
+    // The pictures did not push out what was stored about the music.
+    let again = dir.scan();
+    assert_eq!((again.files_read, again.songs_decoded), (0, 0));
+    assert_eq!(of(&again), of(&music));
+    for kind in [Kind::Music, Kind::Pictures] {
+        assert_eq!(dir.database().scanned_folders(kind).unwrap().len(), 1);
+    }
+}
+
+#[test]
+#[ignore = "slow: writes 10,000 files"]
+fn rescanning_10_000_pictures_takes_under_10_seconds() {
+    let dir = TempDir::new();
+    let base = xtask::pictures::generate(1)[0].bytes.clone();
+    for n in 0..10_000u32 {
+        // Another ending makes another picture. Every tenth is a copy of the one before.
+        let ending = if n % 10 == 9 { n - 1 } else { n };
+        let bytes = [&base[..], &ending.to_le_bytes()].concat();
+        dir.write(&format!("{}/{n}.jpg", n / 500), &bytes);
+    }
+    let first = dir.scan_pictures();
+    assert_eq!((first.files_read, first.groups.len()), (10_000, 1_000));
+    let start = Instant::now();
+    let again = dir.scan_pictures();
+    let took = start.elapsed();
+    println!("rescan: {took:?}");
+    assert_eq!((again.files_read, again.groups.len()), (0, 1_000));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
 fn an_old_database_keeps_its_hashes() {
     let dir = TempDir::new();
     let a = dir.write("a.mp3", &mp3(1));
@@ -577,7 +685,7 @@ fn an_old_database_keeps_its_hashes() {
     let path = dir.0.join("data/library.db");
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TABLE notes; DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
+        "DROP TABLE last_scan; DROP TABLE notes; DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
          DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
          ALTER TABLE groups ADD COLUMN audio_hash BLOB; PRAGMA user_version = 1;",
     )

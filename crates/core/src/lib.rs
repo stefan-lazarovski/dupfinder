@@ -1,4 +1,4 @@
-//! Finds duplicate MP3s. Nothing in here changes a scanned file.
+//! Finds duplicate MP3s and pictures. Nothing in here changes a scanned file.
 
 pub mod cleanup;
 mod clues;
@@ -18,6 +18,29 @@ pub use database::{Database, LoggedMove};
 pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
 pub use recommend::Details;
 pub use scan::{Options, Outcome, Progress, Report, scan};
+
+/// What a scan looks for. Each scan covers one kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Kind {
+    #[default]
+    Music,
+    Pictures,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Music => "music",
+            Self::Pictures => "pictures",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Music, Self::Pictures]
+            .into_iter()
+            .find(|kind| kind.as_str() == name)
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -57,7 +80,7 @@ impl From<rusqlite::Error> for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProblemKind {
     Empty,
-    /// Not an MP3, or too damaged to be read as one.
+    /// Not an MP3 or a picture, or too damaged to be read as one.
     Invalid,
     Unreadable,
     /// Changed while it was being read.

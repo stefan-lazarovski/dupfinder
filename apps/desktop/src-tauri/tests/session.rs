@@ -202,6 +202,41 @@ fn unsafe_requests_are_refused() {
 }
 
 #[test]
+fn pictures_and_music_have_their_own_folders_and_results() {
+    let (fixture, _) = Fixture::new();
+    let session = &fixture.session;
+    assert!(session.set_kind("films").is_err());
+    assert!(session.set_kind("pictures").unwrap().is_empty());
+    assert!(session.results().unwrap().is_none());
+    let folder = fixture.root.join("pictures");
+    for file in xtask::pictures::generate(1) {
+        let path = folder.join(file.path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, file.bytes).unwrap();
+    }
+    session.add_folders(vec![folder]);
+    let results = session.scan(&|_| {}).unwrap().unwrap();
+    let photo = files(&results).find(|file| file.name == "captioned.jpg");
+    let photo = photo.unwrap();
+    assert_eq!(
+        (photo.width, photo.height, photo.suggested),
+        (64, 48, false)
+    );
+    assert_eq!(photo.taken.as_deref(), Some("2021-07-01 12:30:45"));
+    let bytes = media::read_picture(&session.file(photo.id).unwrap());
+    let bytes = bytes.unwrap().unwrap();
+    assert_eq!(media::picture_type(&bytes), Some("image/jpeg"));
+    assert_eq!(media::picture_type(b"\0\0\0\x18ftypheic"), None);
+
+    let chosen = suggested(&results);
+    session.check(&chosen).unwrap();
+    assert_eq!(session.clean(&|_| {}).unwrap().files, chosen.len());
+    assert!(suggested(&session.results().unwrap().unwrap()).is_empty());
+    assert_eq!(session.set_kind("music").unwrap().len(), 1);
+    assert_eq!(session.set_kind("pictures").unwrap().len(), 1);
+}
+
+#[test]
 fn deleting_needs_the_typed_word() {
     let (fixture, results) = Fixture::new();
     let chosen = suggested(&results);

@@ -1,13 +1,12 @@
-import type { Level } from './api'
+import type { Kind, Level } from './api'
 
-export const levelNames: Record<Level, string> = {
-  identical: 'Identical',
-  same_audio: 'Same audio',
-  likely: 'Likely',
-  possible: 'Possible',
+export function levelName(level: Level, kind: Kind): string {
+  if (level === 'same_audio') return kind === 'pictures' ? 'Same picture' : 'Same audio'
+  return { identical: 'Identical', likely: 'Likely', possible: 'Possible' }[level]
 }
 
 export function size(bytes: number): string {
+  if (bytes > 0 && bytes < 1e5) return `${Math.ceil(bytes / 1e3)} KB`
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`
 }
 

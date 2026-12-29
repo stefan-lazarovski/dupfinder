@@ -1,13 +1,13 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
 
-  let { title, onclose, children }: { title: string; onclose: () => void; children: Snippet } =
-    $props()
+  type Props = { title: string; wide?: boolean; onclose: () => void; children: Snippet }
+  let { title, wide = false, onclose, children }: Props = $props()
   let dialog: HTMLDialogElement
   $effect(() => dialog.showModal())
 </script>
 
-<dialog bind:this={dialog} {onclose} aria-label={title}>
+<dialog bind:this={dialog} class={{ wide }} {onclose} aria-label={title}>
   <h2>{title}</h2>
   {@render children()}
 </dialog>
@@ -21,6 +21,11 @@
     border-radius: 10px;
     background: var(--panel);
     color: var(--text);
+  }
+  dialog.wide {
+    width: 94vw;
+    max-width: none;
+    max-height: 92vh;
   }
   dialog[open] {
     display: flex;

@@ -1,4 +1,4 @@
-//! Serves music files to the player, a part at a time. No file stays open between parts, so
+//! Serves pictures to the previews, and music files to the player, a part at a time. No file stays open between parts, so
 //! playing a file never blocks moving it.
 
 use std::fs::File;
@@ -6,6 +6,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const PART: u64 = 1024 * 1024;
+/// Larger pictures get no preview.
+const MAX_PICTURE: u64 = 100 * 1024 * 1024;
 
 pub struct Part {
     pub bytes: Vec<u8>,
@@ -29,6 +31,32 @@ pub fn read_part(path: &Path, range: Option<&str>) -> io::Result<Option<Part>> {
         start,
         total,
     }))
+}
+
+/// The type of a picture that the window can draw. `None` for others, such as HEIC and TIFF.
+pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    let types: [(&[u8], &str); 4] = [
+        (&[0xFF, 0xD8, 0xFF], "image/jpeg"),
+        (b"\x89PNG", "image/png"),
+        (b"GIF8", "image/gif"),
+        (b"BM", "image/bmp"),
+    ];
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    let found = types.iter().find(|(start, _)| bytes.starts_with(start));
+    found.map(|(_, name)| *name)
+}
+
+/// Reads a whole picture. `None` if it is too large.
+pub fn read_picture(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_PICTURE {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PICTURE).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 /// Returns the start and the end, which is not included.

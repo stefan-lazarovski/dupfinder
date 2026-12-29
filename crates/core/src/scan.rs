@@ -21,7 +21,7 @@ use crate::discover::discover;
 use crate::group::{self, AudioSet, Group, Hash, HashedFile, PhysicalFile, SoundMatch};
 use crate::matching::{MIN_SECS, Match, find_matches, notes_match};
 use crate::names::{self, Names};
-use crate::{Database, Error, Level, Problem, ProblemKind, clues};
+use crate::{Database, Error, Kind, Level, Problem, ProblemKind, clues};
 
 /// More readers than this slow hard disks down without helping SSDs much.
 const MAX_THREADS: usize = 8;
@@ -29,10 +29,11 @@ const MAX_THREADS: usize = 8;
 const BATCH: usize = 100;
 
 pub struct Options {
+    pub kind: Kind,
     pub folders: Vec<PathBuf>,
     /// Read every file again instead of trusting its size and modified time.
     pub rehash: bool,
-    /// Skip fingerprints, and with them Likely and Possible matches.
+    /// Skip fingerprints, and with them Likely and Possible matches. Pictures have none.
     pub fast: bool,
 }
 
@@ -46,9 +47,10 @@ pub enum Progress {
 
 #[derive(Debug)]
 pub struct Report {
+    pub kind: Kind,
     /// The scanned folders, without any that lie inside another one.
     pub folders: Vec<PathBuf>,
-    /// MP3 files found, without the ones that are only online.
+    /// MP3 files or pictures found, without the ones that are only online.
     pub files: usize,
     /// How many of them were read. The rest had stored hashes.
     pub files_read: usize,
@@ -91,10 +93,9 @@ pub fn scan(
         cancel,
         progress,
     };
-    let found = discover(&options.folders, cancel, progress)?;
+    let found = discover(&options.folders, options.kind, cancel, progress)?;
     let mut problems = found.problems;
-    let (entries, files_read) =
-        scan.hash_files(database, &found.files, options.rehash, &mut problems)?;
+    let (entries, files_read) = scan.hash_files(database, &found.files, options, &mut problems)?;
 
     let hashed = entries.iter().filter_map(|(path, entry)| {
         let audio_hash = *entry.audio.as_ref().ok()?;
@@ -110,7 +111,7 @@ pub fn scan(
     let mut clues = vec![BTreeSet::new(); sets.len()];
     let mut matches = Vec::new();
     let mut by_melody = Vec::new();
-    if !options.fast {
+    if !options.fast && options.kind == Kind::Music {
         let songs = scan.fingerprint_songs(database, &sets, &entries, &mut problems)?;
         songs_decoded = songs.decoded;
         matches = scan.compare_songs(&sets, &songs.fingerprints);
@@ -132,6 +133,7 @@ pub fn scan(
         .sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let report = Report {
+        kind: options.kind,
         folders: found.roots,
         files: found.files.len(),
         files_read,
@@ -197,7 +199,7 @@ impl Scan<'_> {
         &self,
         database: &mut Database,
         files: &[PathBuf],
-        rehash: bool,
+        options: &Options,
         problems: &mut Vec<Problem>,
     ) -> Result<(HashMap<PathBuf, Entry>, usize), Error> {
         let known = database.entries()?;
@@ -207,7 +209,10 @@ impl Scan<'_> {
         self.run(
             files,
             |done, total| Progress::Hashing { done, total },
-            |path| check(path, known.get(path).filter(|_| !rehash)),
+            |path| {
+                let stored = known.get(path).filter(|_| !options.rehash);
+                check(path, options.kind, stored)
+            },
             |result| {
                 let checked = match result {
                     Ok(checked) => checked,
@@ -587,7 +592,7 @@ struct Checked {
 }
 
 /// Gets a file's hashes, reading it only if needed.
-fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
+fn check(path: &Path, kind: Kind, stored: Option<&Entry>) -> Result<Checked, Problem> {
     let unreadable = |e: io::Error| Problem::new(path, ProblemKind::Unreadable, e);
     let checked = |entry, is_new| Checked {
         path: path.to_owned(),
@@ -605,11 +610,17 @@ fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
     let file = File::open(path).map_err(unreadable)?;
     let file_hash = hash_contents(&file).map_err(unreadable)?;
     // A decoder bug triggered by one odd file must not end the scan.
-    let audio = match catch_unwind(AssertUnwindSafe(|| audio_hash(&file))) {
-        Ok(Ok(hash)) => Ok(hash),
-        Ok(Err(AudioError::Io(e))) => return Err(unreadable(e)),
-        Ok(Err(e @ AudioError::Invalid(_))) => Err(e.to_string()),
-        Err(_) => Err("the MP3 reader failed on this file".to_owned()),
+    let read = catch_unwind(AssertUnwindSafe(|| match kind {
+        Kind::Music => match audio_hash(&file) {
+            Ok(hash) => Ok(Ok(hash)),
+            Err(AudioError::Io(e)) => Err(e),
+            Err(e @ AudioError::Invalid(_)) => Ok(Err(e.to_string())),
+        },
+        Kind::Pictures => picture_hash(&file, file_hash),
+    }));
+    let audio = match read {
+        Ok(result) => result.map_err(unreadable)?,
+        Err(_) => Err("this file cannot be read".to_owned()),
     };
     let after = file
         .metadata()
@@ -626,6 +637,24 @@ fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
         title: None,
     };
     Ok(checked(entry, true))
+}
+
+/// Larger pictures are only compared as whole files, because they are read into memory.
+const MAX_PICTURE: u64 = 500_000_000;
+
+/// The inner error is the reason why the file is not usable.
+fn picture_hash(mut file: &File, file_hash: Hash) -> io::Result<Result<Hash, String>> {
+    let size = file.metadata()?.len();
+    if size > MAX_PICTURE {
+        return Ok(Ok(file_hash));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.rewind()?;
+    file.take(MAX_PICTURE).read_to_end(&mut bytes)?;
+    Ok(match dupfinder_image::read(&bytes) {
+        Ok(picture) => Ok(picture.hash.unwrap_or(file_hash)),
+        Err(reason) => Err(reason.to_owned()),
+    })
 }
 
 pub(crate) fn stamp(metadata: &Metadata) -> io::Result<Stamp> {

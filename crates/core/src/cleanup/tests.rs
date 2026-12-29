@@ -71,7 +71,12 @@ impl Fixture {
     }
 
     fn scan(&self) -> crate::Report {
+        self.scan_kind(Kind::Music)
+    }
+
+    fn scan_kind(&self, kind: Kind) -> crate::Report {
         let options = Options {
+            kind,
             folders: vec![self.music()],
             rehash: false,
             fast: false,
@@ -376,15 +381,88 @@ fn a_crash_at_any_step_loses_nothing() {
 
 #[test]
 fn an_upgrade_keeps_the_undo_log() {
-    let (fixture, _, extra) = two_copies();
-    fixture.apply(&fixture.plan(&[]));
-    // Take the database back to version 3.
-    let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
-    old.execute_batch("DROP TABLE notes; PRAGMA user_version = 3;")
+    for (version, missing) in [(3, "DROP TABLE notes;"), (4, "")] {
+        let (fixture, _, extra) = two_copies();
+        fixture.apply(&fixture.plan(&[]));
+        // Take the database back to an older version.
+        let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
+        old.execute_batch(&format!(
+            "{missing} DROP TABLE last_scan;
+             ALTER TABLE scanned_folders RENAME TO new_folders;
+             CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
+             INSERT INTO scanned_folders SELECT path FROM new_folders;
+             DROP TABLE new_folders; PRAGMA user_version = {version};"
+        ))
         .unwrap();
-    drop(old);
-    assert_eq!(fixture.in_quarantine(), 1);
-    assert_eq!(fixture.restore_all().done, [extra]);
+        drop(old);
+        assert_eq!(fixture.in_quarantine(), 1);
+        assert_eq!(fixture.restore_all().done, [extra]);
+        let folders = fixture.database().scanned_folders(Kind::Music).unwrap();
+        assert_eq!(folders, [fixture.music()]);
+        assert_eq!(fixture.database().last_kind().unwrap(), Kind::Music);
+        assert_eq!(fixture.scan().files_read, 0, "version {version}");
+    }
+}
+
+/// The bytes of a generated picture.
+fn picture(path: &str) -> Vec<u8> {
+    let set = xtask::pictures::generate(1);
+    let file = set.into_iter().find(|file| file.path == path);
+    file.unwrap().bytes
+}
+
+#[test]
+fn pictures_are_moved_and_restored() {
+    let fixture = Fixture::new();
+    let plain = fixture.write("a.jpg", &picture("photo1/no details.jpg"));
+    let best = fixture.write("copy/b (1).jpg", &picture("photo1/captioned.jpg"));
+    let camera = fixture.write("c.jpg", &picture("photo1/IMG_0001.jpg"));
+    let kept = fixture.write("safe/d.png", &picture("drawing1/drawing.png"));
+    let extra = fixture.write("e.png", &picture("drawing1/titled.png"));
+    fixture.write("f.jpg", &picture("photo1/look-alikes/rotated.jpg"));
+    fixture
+        .database()
+        .protect(&fixture.music().join("safe"))
+        .unwrap();
+    let before = fixture.files();
+    fixture.scan_kind(Kind::Pictures);
+
+    let plan = fixture.plan(&[]);
+    let mut moves: Vec<_> = plan.moves.iter().map(|m| (&m.path, &m.keep)).collect();
+    moves.sort();
+    // The copy with the most details stays, and so does the protected one.
+    let mut expected = [(&plain, &best), (&camera, &best), (&extra, &kept)];
+    expected.sort();
+    assert_eq!(moves, expected);
+    let reason = plan.moves.iter().find(|m| m.path == plain).unwrap().reason;
+    assert_eq!(reason, "it has more camera details");
+    assert_eq!(fixture.apply(&plan).done.len(), 3);
+    assert_eq!(fixture.files().len(), before.len());
+    assert_eq!(fixture.restore_all().done.len(), 3);
+    assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn a_picture_with_companions_is_not_selected() {
+    let fixture = Fixture::new();
+    let bytes = picture("photo1/IMG_0001.jpg");
+    let live = fixture.write("a/IMG_1.jpg", &bytes);
+    let video = fixture.write("a/IMG_1.MOV", b"video");
+    let edited = fixture.write("b/IMG_1.jpg", &bytes);
+    fixture.write("b/IMG_1.jpg.xmp", b"edits");
+    let plain = fixture.write("c/IMG_1.jpg", &bytes);
+    fixture.scan_kind(Kind::Pictures);
+
+    let plan = fixture.plan(&[]);
+    let moves: Vec<_> = plan.moves.iter().map(|m| &m.path).collect();
+    assert_eq!(moves, [&plain]);
+    assert_eq!(plan.skipped.len(), 1);
+    assert!(plan.skipped[0].reason.starts_with("another file belongs"));
+    // The user can still choose it, but the video stays.
+    let chosen = fixture.plan(&[&live]);
+    assert_eq!(chosen.moves[0].keep, edited);
+    assert_eq!(fixture.apply(&chosen).done, [live]);
+    assert!(video.exists());
 }
 
 #[test]

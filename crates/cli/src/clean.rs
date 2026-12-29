@@ -134,10 +134,9 @@ fn describe(plan: &Plan) -> String {
     let mut text = String::new();
     for planned in &plan.moves {
         let level = match planned.level {
-            Level::Identical => "identical",
-            Level::SameAudio => "same audio",
-            Level::Likely => "likely the same song",
-            Level::Possible => "possibly the same song",
+            Level::Likely => "likely the same song".to_owned(),
+            Level::Possible => "possibly the same song".to_owned(),
+            level => level.name(plan.kind).to_lowercase(),
         };
         text += &format!("move  {}\n", display_path(&planned.path));
         text += &format!("keep  {}\n", display_path(&planned.keep));

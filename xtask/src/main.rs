@@ -4,11 +4,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xtask::{Result, testset, tune};
+use xtask::{Result, pictures, testset, tune};
 
 const USAGE: &str = "Usage:
   cargo xtask testset [--out DIR] [--seed N]
       Generates a labelled MP3 collection. Default folder: target/testset, default seed: 1.
+  cargo xtask pictures DIR
+      Writes the labelled test pictures to a new folder.
   cargo xtask tune [SEED...]
       Prints fingerprint scores for generated songs. Default seeds: 1 2 3.
   cargo xtask tune --real DIR
@@ -28,6 +30,7 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|task| task.to_str()) {
         Some("testset") => run_testset(args),
+        Some("pictures") => write_pictures(args.next().ok_or(USAGE)?.as_ref()),
         Some("tune") => run_tune(args),
         _ => Err(USAGE.into()),
     }
@@ -64,6 +67,16 @@ fn run_testset(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         std::path::absolute(&out)?.display(),
         started.elapsed().as_secs_f32()
     );
+    Ok(())
+}
+
+fn write_pictures(folder: &Path) -> Result<()> {
+    std::fs::create_dir(folder)?;
+    for file in pictures::generate(1) {
+        let path = folder.join(file.path);
+        std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
+        std::fs::write(path, file.bytes)?;
+    }
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 //! Developer tasks, and the generated test set used by other crates' tests.
 
 pub mod mp3;
+pub mod pictures;
 pub mod synth;
 pub mod tags;
 pub mod testset;

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { api, type Checked, type Done, type FileRow } from './api'
-  import type { Level, Progress, Results, Skipped } from './api'
+  import type { GroupRow, Kind, Level, Progress, Results, Skipped } from './api'
   import Dialog from './Dialog.svelte'
-  import { count, levelNames, size } from './format'
+  import { count, levelName, size } from './format'
   import GroupList from './GroupList.svelte'
+  import Preview from './Preview.svelte'
   import Player from './Player.svelte'
   import Quarantine from './Quarantine.svelte'
   import SkippedList from './SkippedList.svelte'
@@ -13,6 +14,9 @@
   let tab = $state<Tab>('duplicates')
   let startError = $state('')
   let ready = $state(false)
+  let kind = $state<Kind>('music')
+  /** The pictures shown next to each other. */
+  let comparing = $state.raw<GroupRow | null>(null)
   let folders = $state.raw<string[]>([])
   let protectedFolders = $state.raw<string[]>([])
   let quarantined = $state(0)
@@ -45,6 +49,7 @@
   async function start() {
     try {
       const state = await api.start()
+      kind = state.kind
       folders = state.folders
       protectedFolders = state.protected
       quarantined = state.quarantined
@@ -59,6 +64,17 @@
     }
   }
   start()
+
+  async function choose(next: Kind) {
+    if (next === kind) return
+    player?.stop()
+    const found = await run('Updating folders', () => api.setKind(next))
+    if (!found) return
+    kind = next
+    folders = found
+    results = null
+    ticked = new Set()
+  }
 
   async function scan() {
     player?.stop()
@@ -135,7 +151,7 @@
     (results?.groups ?? []).map((group) => ({
       group,
       text: group.files
-        .map((f) => [f.folder, f.name, f.artist, f.title].join('\n'))
+        .map((f) => [f.folder, f.name, f.artist, f.title, f.taken].join('\n'))
         .join('\n')
         .toLowerCase(),
     })),
@@ -156,7 +172,12 @@
     const sizes = new Map(results ? allFiles(results).map((file) => [file.id, file.size]) : [])
     return [...ticked].reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
   })
-  const levels: Level[] = ['identical', 'same_audio', 'likely', 'possible']
+  /** Pictures have no weaker levels yet. */
+  let levels = $derived<Level[]>(
+    kind === 'pictures'
+      ? ['identical', 'same_audio']
+      : ['identical', 'same_audio', 'likely', 'possible'],
+  )
 </script>
 
 {#snippet tabButton(name: Tab, label: string)}
@@ -200,6 +221,16 @@
 
     <div class={['view', { hidden: tab !== 'duplicates' }]}>
       <div class="folders row">
+        <div class="kinds" role="group" aria-label="What to look for">
+          {#each [['music', 'Music'], ['pictures', 'Pictures']] as const as [name, label]}
+            <button
+              class="plain filter"
+              aria-pressed={kind === name}
+              disabled={busy}
+              onclick={() => choose(name)}>{label}</button
+            >
+          {/each}
+        </div>
         <div class="grow chips">
           {#each folders as folder, index (folder)}
             <span class="chip">
@@ -232,7 +263,7 @@
         <div class="filters row">
           {@render filterButton('all', 'All', results.groups.length)}
           {#each levels as level}
-            {@render filterButton(level, levelNames[level], counts[level])}
+            {@render filterButton(level, levelName(level, kind), counts[level])}
           {/each}
           {#if results.problems.length > 0}
             {@render filterButton('problems', 'Problems', results.problems.length)}
@@ -240,7 +271,7 @@
           <span class="grow"></span>
           <input
             type="search"
-            placeholder="Search names, folders and tags"
+            placeholder={kind === 'pictures' ? 'Search names, folders, dates' : 'Search names, folders and tags'}
             aria-label="Search"
             bind:value={search}
             oninput={() => list?.scrollToTop()}
@@ -271,13 +302,17 @@
           {/if}
           <GroupList
             bind:this={list}
+            {kind}
             groups={shown}
             roots={folders}
             {ticked}
             playing={player?.playing() ?? null}
             disabled={busy}
             ontick={tick}
-            onplay={(file, group) => player?.toggle(file, group)}
+            onopen={(file, group) => {
+              if (kind === 'pictures') comparing = group
+              else player?.toggle(file, group)
+            }}
             onshow={show}
           />
         {/if}
@@ -295,9 +330,9 @@
         </footer>
       {:else}
         <div class="center">
-          <h2>Find duplicate songs</h2>
+          <h2>Find duplicate {kind === 'pictures' ? 'pictures' : 'songs'}</h2>
           <p class="muted">
-            Add your music folders and scan. Scanning never changes your files. The first scan of a
+            Add your {kind === 'pictures' ? 'picture' : 'music'} folders and scan. Scanning never changes your files. The first scan of a
             large collection takes a while, later ones are quick.
           </p>
         </div>
@@ -360,7 +395,29 @@
   {/if}
 </div>
 
-{#if confirming}
+{#if comparing}
+  <Dialog
+    title={`${levelName(comparing.level, kind)}: ${count(comparing.files.length, 'picture')}`}
+    wide
+    onclose={() => (comparing = null)}
+  >
+    <div class="compare">
+      {#each comparing.files as file (file.id)}
+        <figure>
+          <div class="large"><Preview {file} /></div>
+          <figcaption>
+            <div class="cut" title={file.name}>{file.name}</div>
+            <div class="cut muted" title={file.folder}>{file.folder}</div>
+          </figcaption>
+        </figure>
+      {/each}
+    </div>
+    <div class="row">
+      <span class="grow muted">{comparing.reason}</span>
+      <button class="primary" onclick={() => (comparing = null)}>Close</button>
+    </div>
+  </Dialog>
+{:else if confirming}
   {const { files, likely, bytes, skipped } = $derived(confirming)}
   <Dialog
     title={files === 0 ? 'Nothing to move' : `Move ${count(files, 'file')} to quarantine?`}
@@ -444,6 +501,23 @@
   }
   .filters input {
     width: 250px;
+  }
+  .kinds {
+    display: flex;
+    gap: 4px;
+  }
+  .compare {
+    display: flex;
+    gap: 14px;
+    overflow-x: auto;
+  }
+  figure {
+    flex: 1 0 300px;
+    min-width: 0;
+    margin: 0;
+  }
+  .large {
+    height: 60vh;
   }
   .chips {
     display: flex;

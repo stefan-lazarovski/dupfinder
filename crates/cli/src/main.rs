@@ -11,15 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dupfinder_core::{Database, Options, Outcome, Progress, cleanup, display_path, scan};
+use dupfinder_core::{Database, Kind, Options, Outcome, Progress, cleanup, display_path, scan};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Finds duplicate MP3 files, also at other bitrates.
+const USAGE: &str = "Finds duplicate MP3 files, also at other bitrates, and duplicate pictures.
 
 Usage: dupfinder <command> [--db FILE]
 
   scan FOLDER...            Find duplicates. Never changes your files.
+      --pictures            Look for pictures instead of MP3 files
       --fast                Skip Likely and Possible matches, which need decoding
       --json                Print the result as JSON
       --rehash              Read every file again instead of reusing stored results
@@ -141,7 +142,13 @@ pub fn print(text: &str) -> Result<()> {
 
 fn run_scan(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Result<ExitCode> {
     let json = args.flag("--json");
+    let kind = if args.flag("--pictures") {
+        Kind::Pictures
+    } else {
+        Kind::Music
+    };
     let options = Options {
+        kind,
         rehash: args.flag("--rehash"),
         fast: args.flag("--fast"),
         folders: args.paths()?,

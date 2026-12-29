@@ -1,13 +1,15 @@
 //! The state behind the window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use dupfinder_core::cleanup::{self, Changes, Plan, Skipped};
-use dupfinder_core::{Database, Level, Options, Outcome, Progress, Report, display_path, scan};
+use dupfinder_core::{
+    Database, Kind, Level, Options, Outcome, Progress, Report, display_path, scan,
+};
 use serde::Serialize;
 
 use crate::results::{self, Ids, Results};
@@ -28,7 +30,9 @@ pub struct Session {
 /// Only locked for a moment.
 #[derive(Default)]
 struct Current {
-    folders: Vec<PathBuf>,
+    kind: Kind,
+    /// The chosen folders for each kind.
+    folders: HashMap<Kind, Vec<PathBuf>>,
     ids: Ids,
     report: Option<Report>,
     /// The cleanup the user was asked to confirm.
@@ -37,6 +41,7 @@ struct Current {
 
 #[derive(Debug, Serialize)]
 pub struct Start {
+    pub kind: &'static str,
     pub folders: Vec<String>,
     pub protected: Vec<String>,
     pub quarantined: usize,
@@ -79,6 +84,17 @@ pub struct QuarantineRow {
     pub path: String,
     pub kept: String,
     pub size: u64,
+}
+
+impl Current {
+    fn folders(&mut self) -> &mut Vec<PathBuf> {
+        self.folders.entry(self.kind).or_default()
+    }
+
+    fn folder_rows(&mut self) -> Vec<String> {
+        let folders = self.folders().iter();
+        folders.map(|path| display_path(path)).collect()
+    }
 }
 
 fn message(error: impl ToString) -> String {
@@ -132,14 +148,15 @@ impl Session {
             let warnings = cleanup::recover(database).map_err(message)?;
             let mut current = self.current();
             if current.folders.is_empty() {
-                current.folders = database.scanned_folders().map_err(message)?;
+                current.kind = database.last_kind().map_err(message)?;
+                for kind in [Kind::Music, Kind::Pictures] {
+                    let folders = database.scanned_folders(kind).map_err(message)?;
+                    current.folders.insert(kind, folders);
+                }
             }
             Ok(Start {
-                folders: current
-                    .folders
-                    .iter()
-                    .map(|path| display_path(path))
-                    .collect(),
+                kind: current.kind.as_str(),
+                folders: current.folder_rows(),
                 protected: protected(database)?,
                 quarantined: cleanup::quarantined(database).map_err(message)?.len(),
                 warnings: skipped_rows(&warnings),
@@ -152,42 +169,51 @@ impl Session {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    /// Chooses what to look for, and returns the folders for it. The results are gone then.
+    pub fn set_kind(&self, name: &str) -> Result<Vec<String>> {
+        let kind = Kind::from_name(name).ok_or("This kind of file is not supported.")?;
+        self.run(|_| {
+            let mut current = self.current();
+            if current.kind != kind {
+                current.kind = kind;
+                current.report = None;
+                current.plan = None;
+            }
+            Ok(current.folder_rows())
+        })
+    }
+
     pub fn add_folders(&self, folders: Vec<PathBuf>) -> Vec<String> {
         let mut current = self.current();
         for folder in folders {
             // The full path, as a scan stores it.
             let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
-            if !current.folders.contains(&folder) {
-                current.folders.push(folder);
+            if !current.folders().contains(&folder) {
+                current.folders().push(folder);
             }
         }
-        current
-            .folders
-            .iter()
-            .map(|path| display_path(path))
-            .collect()
+        current.folder_rows()
     }
 
     pub fn remove_folder(&self, index: usize) -> Vec<String> {
         let mut current = self.current();
-        if index < current.folders.len() {
-            current.folders.remove(index);
+        if index < current.folders().len() {
+            current.folders().remove(index);
         }
-        current
-            .folders
-            .iter()
-            .map(|path| display_path(path))
-            .collect()
+        current.folder_rows()
     }
 
     /// Returns `None` if it was cancelled. The previous results stay valid then.
     pub fn scan(&self, progress: &(dyn Fn(ProgressText) + Sync)) -> Result<Option<Results>> {
         self.run(|database| {
+            let mut current = self.current();
             let options = Options {
-                folders: self.current().folders.clone(),
+                kind: current.kind,
+                folders: current.folders().clone(),
                 rehash: false,
                 fast: false,
             };
+            drop(current);
             if options.folders.is_empty() {
                 return Err("Add a folder first.".into());
             }

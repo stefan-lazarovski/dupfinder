@@ -1,8 +1,10 @@
 <script lang="ts">
-  import type { FileRow, GroupRow } from './api'
-  import { count, levelNames, size, time } from './format'
+  import type { FileRow, GroupRow, Kind } from './api'
+  import { count, levelName, size, time } from './format'
+  import Preview from './Preview.svelte'
 
   type Props = {
+    kind: Kind
     groups: GroupRow[]
     /** The scanned folders, to shorten paths. */
     roots: string[]
@@ -10,14 +12,15 @@
     playing: number | null
     disabled: boolean
     ontick: (changes: Map<number, boolean>) => void
-    onplay: (file: FileRow, group: GroupRow) => void
+    /** Plays a song, or shows the pictures of a group. */
+    onopen: (file: FileRow, group: GroupRow) => void
     onshow: (file: FileRow) => void
   }
-  let { groups, roots, ticked, playing, disabled, ontick, onplay, onshow }: Props = $props()
+  let { kind, groups, roots, ticked, playing, disabled, ontick, onopen, onshow }: Props = $props()
 
   // Only the visible rows are drawn. So every row needs a known height.
   const GROUP = 44
-  const FILE = 54
+  let FILE = $derived(kind === 'pictures' ? 96 : 54)
   const EXTRA = 300
 
   type Row = { top: number; group: GroupRow; file: FileRow | null }
@@ -83,6 +86,7 @@
     const parts = [size(file.size)]
     if (file.bitrate > 0) parts.unshift(`${file.bitrate} kbps`)
     if (file.seconds > 0) parts.unshift(time(file.seconds))
+    if (file.width > 0) parts.unshift(`${file.width} × ${file.height}`)
     return parts.join('  ·  ')
   }
 </script>
@@ -111,9 +115,20 @@
               />
             </label>
           {/if}
-          <button onclick={() => onplay(file, group)} aria-label="Play {file.name}">
-            {playing === file.id ? 'Pause' : 'Play'}
-          </button>
+          {#if kind === 'pictures'}
+            <button
+              class="plain preview"
+              title="Compare the pictures"
+              aria-label="Compare {file.name}"
+              onclick={() => onopen(file, group)}
+            >
+              <Preview {file} />
+            </button>
+          {:else}
+            <button onclick={() => onopen(file, group)} aria-label="Play {file.name}">
+              {playing === file.id ? 'Pause' : 'Play'}
+            </button>
+          {/if}
           <div class="grow">
             <div class="cut" title={file.name}>
               <span class="name">{file.name}</span>
@@ -124,6 +139,7 @@
               {/if}
             </div>
             <div class="cut muted" title={file.folder}>{shortFolder(file.folder)}</div>
+            {#if file.taken}<div class="muted">Taken {file.taken}</div>{/if}
           </div>
           <div class="facts">
             <div>{describe(file)}</div>
@@ -131,8 +147,8 @@
               <div class="cut warn" title={file.note}>{file.note}</div>
             {:else if file.better}
               {const { level, name, reason } = $derived(file.better)}
-              <div class="cut muted" title="{levelNames[level]} match with {name}. Suggested to keep that one, because {reason}.">
-                {levelNames[level]}: {aboutOther(reason)}
+              <div class="cut muted" title="{levelName(level, kind)} match with {name}. Suggested to keep that one, because {reason}.">
+                {levelName(level, kind)}: {aboutOther(reason)}
               </div>
             {:else if group.level !== 'possible'}
               <div class="best">Suggested to keep</div>
@@ -150,7 +166,7 @@
         </div>
       {:else}
         <div class="group" style:top="{top}px" style:height="{GROUP}px">
-          <span class="level {group.level}">{levelNames[group.level]}</span>
+          <span class="level {group.level}">{levelName(group.level, kind)}</span>
           <span class="cut">{count(group.files.length, 'file')}: {group.reason}</span>
         </div>
       {/if}
@@ -195,6 +211,12 @@
   }
   .file button:not(.plain) {
     width: 58px;
+  }
+  .file .preview {
+    flex: none;
+    width: 112px;
+    height: 84px;
+    padding: 0;
   }
   .tick {
     display: grid;

@@ -9,10 +9,10 @@ use dupfinder_platform::{path_from_bytes, path_to_bytes};
 use rusqlite::{Connection, params};
 
 use crate::group::Hash;
-use crate::{Error, Problem, Report, SoundMatch};
+use crate::{Error, Kind, Problem, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -79,6 +79,22 @@ CREATE TABLE matches (
     error    REAL NOT NULL,
     reason   TEXT NOT NULL
 );
+";
+
+const UPGRADE_TO_5: &str = "
+-- The kind of the last completed scan: music or pictures.
+CREATE TABLE last_scan (kind TEXT NOT NULL);
+INSERT INTO last_scan VALUES ('music');
+
+-- The folders of the last scan of each kind.
+ALTER TABLE scanned_folders RENAME TO old_folders;
+CREATE TABLE scanned_folders (
+    kind TEXT NOT NULL,
+    path BLOB NOT NULL,
+    PRIMARY KEY (kind, path)
+) WITHOUT ROWID;
+INSERT INTO scanned_folders SELECT 'music', path FROM old_folders;
+DROP TABLE old_folders;
 ";
 
 const UPGRADE_TO_4: &str = "
@@ -189,7 +205,7 @@ pub struct Stamp {
 pub struct Entry {
     pub stamp: Stamp,
     pub file_hash: Hash,
-    /// The audio hash, or the reason there is none.
+    /// The hash of the audio or picture, or the reason there is none.
     pub audio: Result<Hash, String>,
     /// The title in the tags, if it was read already.
     pub title: Option<String>,
@@ -251,7 +267,10 @@ impl Database {
             if version < 3 {
                 transaction.execute_batch(UPGRADE_TO_3)?;
             }
-            transaction.execute_batch(UPGRADE_TO_4)?;
+            if version < 4 {
+                transaction.execute_batch(UPGRADE_TO_4)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_5)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -400,19 +419,21 @@ impl Database {
     /// Replaces the result of the previous scan.
     pub(crate) fn save_report(&mut self, report: &Report) -> Result<(), Error> {
         let transaction = self.0.transaction()?;
-        transaction.execute_batch(
-            "DELETE FROM matches; DELETE FROM groups; DELETE FROM problems;
-                DELETE FROM scanned_folders;",
-        )?;
+        transaction
+            .execute_batch("DELETE FROM matches; DELETE FROM groups; DELETE FROM problems;")?;
+        let kind = report.kind.as_str();
+        transaction.execute("UPDATE last_scan SET kind = ?1", [kind])?;
+        transaction.execute("DELETE FROM scanned_folders WHERE kind = ?1", [kind])?;
         for folder in &report.folders {
             let path = path_to_bytes(folder);
-            transaction.execute("INSERT INTO scanned_folders VALUES (?1)", [path])?;
+            let insert = "INSERT INTO scanned_folders VALUES (?1, ?2)";
+            transaction.execute(insert, params![kind, path])?;
         }
         for group in &report.groups {
             let level = group.level();
             transaction.execute(
                 "INSERT INTO groups (level, reason) VALUES (?1, ?2)",
-                params![level.as_str(), level.reason()],
+                params![level.as_str(), level.reason(report.kind)],
             )?;
             let id = transaction.last_insert_rowid();
             let mut insert = transaction
@@ -470,9 +491,22 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The folders of the last scan.
-    pub fn scanned_folders(&self) -> Result<Vec<PathBuf>, Error> {
-        self.paths("SELECT path FROM scanned_folders ORDER BY path")
+    /// What the last scan looked for.
+    pub fn last_kind(&self) -> Result<Kind, Error> {
+        let query = "SELECT kind FROM last_scan";
+        let name: String = self.0.query_row(query, [], |row| row.get(0))?;
+        Ok(Kind::from_name(&name).unwrap_or_default())
+    }
+
+    /// The folders of the last scan of this kind.
+    pub fn scanned_folders(&self, kind: Kind) -> Result<Vec<PathBuf>, Error> {
+        let mut query = self
+            .0
+            .prepare("SELECT path FROM scanned_folders WHERE kind = ?1 ORDER BY path")?;
+        let rows = query.query_map([kind.as_str()], |row| {
+            Ok(path_from_bytes(&row.get::<_, Vec<u8>>(0)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Files in these folders are never moved or changed.
