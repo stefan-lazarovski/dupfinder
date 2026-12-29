@@ -6,7 +6,9 @@ publish.workspace = true
 
 [dependencies]
 dupfinder-audio = { version = "0.1.0", path = "../crates/audio" }
+dupfinder-image = { version = "0.1.0", path = "../crates/image" }
 dupfinder-core = { version = "0.1.0", path = "../crates/core" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 lofty = "0.26.0"
 mp3lame-encoder = "0.3.0"
 rayon = "1.12.0"

@@ -5,6 +5,7 @@ const EXIF_PART: u16 = 0x8769;
 const GPS_PART: u16 = 0x8825;
 const INTEROP_PART: u16 = 0xA005;
 const TAKEN: u16 = 0x9003;
+const TAKEN_PART: u16 = 0x9291;
 const MAKER_NOTE: u16 = 0x927C;
 const COLOUR_SPACE: u16 = 0xA001;
 /// Transfer function, white point, primaries, reference black and white, gamma.
@@ -113,15 +114,20 @@ impl Exif {
 
     fn add(&mut self, tiff: &Tiff, entries: &[Entry]) -> Option<()> {
         self.details += entries.len() as u32;
+        let mut part = None;
         for entry in entries {
             match entry.tag {
                 // 1 means upright, and sRGB. That is the same as leaving it out.
                 ORIENTATION | COLOUR_SPACE if tiff.value(entry)? != 1 => self.keep(tiff, entry),
                 MAKER_NOTE => self.maker_note = Some(entry.value.to_vec()),
                 TAKEN => self.taken = date(entry.value),
+                TAKEN_PART => part = digits(entry.value),
                 tag if COLOURS.contains(&tag) => self.keep(tiff, entry),
                 _ => {}
             }
+        }
+        if let (Some(taken), Some(part)) = (&mut self.taken, part) {
+            *taken += &format!(".{part}");
         }
         Some(())
     }
@@ -132,6 +138,14 @@ impl Exif {
         self.look.extend((entry.value.len() as u32).to_le_bytes());
         self.look.extend(entry.value);
     }
+}
+
+/// The part of a second at which a picture was taken. This tells pictures in a burst apart.
+fn digits(value: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(value).ok()?;
+    let text = text.trim_end_matches(['\0', ' ']);
+    let is_number = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    is_number.then_some(text)
 }
 
 /// Turns "2024:05:31 18:20:00" into "2024-05-31 18:20:00". Cameras without a clock store zeros

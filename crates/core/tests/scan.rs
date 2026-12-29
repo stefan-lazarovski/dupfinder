@@ -606,12 +606,19 @@ fn pictures_follow_the_labels() {
     let labelled: Vec<_> = labels.iter().collect();
     for (i, (a, x)) in labelled.iter().enumerate() {
         for (b, y) in &labelled[i + 1..] {
+            let level = found.get(&((*a).clone(), (*b).clone())).copied();
+            let folder = |path: &str| path.split('/').next().map(str::to_owned);
             let expected = match (x.picture == y.picture, x.bytes == y.bytes) {
+                // The same picture with another colour profile, for example.
+                (false, _) if folder(&x.path) == folder(&y.path) => {
+                    let weak = matches!(level, None | Some(Level::Likely | Level::Possible));
+                    assert!(weak, "{} / {} is {level:?}", x.path, y.path);
+                    continue;
+                }
                 (false, _) => None,
                 (true, true) => Some(Level::Identical),
                 (true, false) => Some(Level::SameAudio),
             };
-            let level = found.get(&((*a).clone(), (*b).clone())).copied();
             assert_eq!(level, expected, "{} / {}", x.path, y.path);
         }
     }
@@ -620,9 +627,111 @@ fn pictures_follow_the_labels() {
         .filter(|(_, file)| file.kind == xtask::pictures::Kind::Bad)
         .map(|(path, _)| path.clone())
         .collect();
-    let reported: BTreeSet<_> = report.problems.iter().map(|p| p.path.clone()).collect();
+    // The small GIF, BMP and TIFF files only have the right start. Exact copies are still found.
+    let problems = report.problems.iter();
+    let unusable = problems.filter(|p| p.kind != ProblemKind::Undecodable);
+    let reported: BTreeSet<_> = unusable.map(|p| p.path.clone()).collect();
     assert_eq!(reported, bad);
     assert_eq!(dir.scan_pictures().files_read, 0);
+}
+
+#[test]
+fn screenshots_with_another_time_are_only_possible() {
+    let dir = TempDir::new();
+    let [a, b] = xtask::looks::screenshots(1).unwrap();
+    dir.write("a.png", &a);
+    dir.write("b.png", &b);
+    let report = dir.scan_pictures();
+    assert!(report.groups.is_empty());
+    assert_eq!(report.possible.len(), 1);
+    assert!(report.possible[0].reason.contains("a small detail differs"));
+}
+
+/// Scans generated pictures with resized and converted copies, and with look-alikes.
+fn check_similar_pictures(seed: u64, scenes: usize) {
+    let dir = TempDir::new();
+    let files = xtask::looks::generate(seed, scenes).unwrap();
+    let labels: Vec<(PathBuf, _)> = files
+        .iter()
+        .map(|file| {
+            let path = dir.write(&file.path, &file.bytes);
+            (fs::canonicalize(path).unwrap(), file)
+        })
+        .collect();
+    let before = snapshot(&dir.music());
+    let report = dir.scan_pictures();
+    assert_eq!(snapshot(&dir.music()), before, "scanning changed a file");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+    let found = pairs(&report);
+    let (mut copies, mut likely, mut changed, mut shown) = (0, 0, 0, 0);
+    for (i, (a, x)) in labels.iter().enumerate() {
+        for (b, y) in &labels[i + 1..] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            let level = found.get(&(key.0.clone(), key.1.clone())).copied();
+            let is_original = i == 0 || labels[i - 1].1.scene != x.scene;
+            if x.scene != y.scene {
+                assert_eq!(level, None, "{} / {}", x.path, y.path);
+            } else if x.look != y.look {
+                let weak = matches!(level, None | Some(Level::Possible));
+                assert!(weak, "{} / {} is {level:?}", x.path, y.path);
+                changed += usize::from(is_original);
+                shown += usize::from(is_original && level.is_some());
+            } else if is_original && y.path.ends_with(".gif") {
+                // With 256 colours, parts of a photo can look quite different.
+                assert!(level.is_some(), "{} was not found", y.path);
+            } else if is_original {
+                copies += 1;
+                // Saving a page as PNG again gives the same file.
+                let is_found = level.is_some_and(|level| level <= Level::Likely);
+                likely += usize::from(is_found);
+                if !is_found {
+                    println!("{} is {level:?}", y.path);
+                }
+            }
+        }
+    }
+    println!(
+        "seed {seed}: {likely} of {copies} copies were found, {shown} of {changed} look-alikes \
+         are Possible"
+    );
+    assert!(likely * 100 >= copies * 95, "only {likely} of {copies}");
+
+    let again = dir.scan_pictures();
+    assert_eq!((again.files_read, again.songs_decoded), (0, 0));
+    assert_eq!(
+        (again.groups, again.possible),
+        (report.groups, report.possible)
+    );
+}
+
+#[test]
+fn similar_pictures_follow_the_labels() {
+    check_similar_pictures(1, 5);
+}
+
+#[test]
+#[ignore = "slow: generates and scans many pictures"]
+fn similar_pictures_are_right_on_unseen_seed_6() {
+    check_similar_pictures(6, 20);
+}
+
+#[test]
+#[ignore = "slow: generates and scans many pictures"]
+fn similar_pictures_are_right_on_unseen_seed_7() {
+    check_similar_pictures(7, 20);
+}
+
+#[test]
+#[ignore = "slow: generates and scans many pictures"]
+fn similar_pictures_are_right_on_unseen_seed_8() {
+    check_similar_pictures(8, 20);
+}
+
+#[test]
+#[ignore = "slow: generates and scans many pictures"]
+fn similar_pictures_are_right_on_unseen_seed_9() {
+    check_similar_pictures(9, 20);
 }
 
 #[test]
@@ -658,11 +767,10 @@ fn music_and_pictures_never_mix() {
 #[ignore = "slow: writes 10,000 files"]
 fn rescanning_10_000_pictures_takes_under_10_seconds() {
     let dir = TempDir::new();
-    let base = xtask::pictures::generate(1)[0].bytes.clone();
     for n in 0..10_000u32 {
-        // Another ending makes another picture. Every tenth is a copy of the one before.
-        let ending = if n % 10 == 9 { n - 1 } else { n };
-        let bytes = [&base[..], &ending.to_le_bytes()].concat();
+        // Every tenth is a copy of the one before.
+        let shown = if n % 10 == 9 { n - 1 } else { n };
+        let bytes = xtask::pictures::numbered(shown.into());
         dir.write(&format!("{}/{n}.jpg", n / 500), &bytes);
     }
     let first = dir.scan_pictures();
@@ -685,7 +793,7 @@ fn an_old_database_keeps_its_hashes() {
     let path = dir.0.join("data/library.db");
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TABLE last_scan; DROP TABLE notes; DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
+        "DROP TABLE looks; DROP TABLE last_scan; DROP TABLE notes; DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
          DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
          ALTER TABLE groups ADD COLUMN audio_hash BLOB; PRAGMA user_version = 1;",
     )

@@ -169,10 +169,14 @@ fn run_scan(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Res
             let text = match progress {
                 Progress::Finding { files } => format!("Found {files} files"),
                 Progress::Hashing { done, total } => format!("Checked {done} of {total} files"),
-                Progress::Fingerprinting { done, total } => {
-                    format!("Listened to {done} of {total} songs")
-                }
-                Progress::Comparing { done, total } => format!("Compared {done} of {total} songs"),
+                Progress::Fingerprinting { done, total } => match kind {
+                    Kind::Music => format!("Listened to {done} of {total} songs"),
+                    Kind::Pictures => format!("Looked at {done} of {total} pictures"),
+                },
+                Progress::Comparing { done, total } => match kind {
+                    Kind::Music => format!("Compared {done} of {total} songs"),
+                    Kind::Pictures => format!("Compared {done} of {total} pictures"),
+                },
             };
             eprint!("\r{text:50}");
         }

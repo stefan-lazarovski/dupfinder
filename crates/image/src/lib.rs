@@ -1,16 +1,20 @@
 //! Picture features: a hash of what a picture looks like, and its camera details.
 //!
-//! Nothing is decoded. A file is split into its parts, and only parts that are known not to
+//! For the hash, nothing is decoded. A file is split into its parts, and only parts that are known not to
 //! change how the picture looks are left out of the hash. So an unknown part can hide a
 //! duplicate, but never make two different pictures match.
 
 mod exif;
 mod jpeg;
+mod look;
 mod png;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+use image::ImageReader;
+
 use exif::Exif;
+pub use look::{Comparison, LOOK_VERSION, Look, LookError, look};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Picture {
@@ -20,7 +24,8 @@ pub struct Picture {
     /// 0 if unknown.
     pub width: u32,
     pub height: u32,
-    /// When it was taken, as in "2024-05-31 18:20:00".
+    /// When it was taken, as in "2024-05-31 18:20:00". Some cameras add parts of a second, as in
+    /// "2024-05-31 18:20:00.25".
     pub taken: Option<String>,
     /// How many camera details, captions and comments the file holds.
     pub details: u32,
@@ -51,7 +56,14 @@ pub fn read_details(source: &mut (impl Read + Seek)) -> io::Result<Picture> {
         source.seek(SeekFrom::Start(2))?;
         jpeg::without_data(source)?
     } else {
-        return Ok(Picture::default());
+        source.seek(SeekFrom::Start(0))?;
+        let reader = ImageReader::new(io::BufReader::new(source)).with_guessed_format()?;
+        let (width, height) = reader.into_dimensions().unwrap_or_default();
+        return Ok(Picture {
+            width,
+            height,
+            ..Picture::default()
+        });
     };
     let picture = read(&short).unwrap_or_default();
     Ok(Picture {

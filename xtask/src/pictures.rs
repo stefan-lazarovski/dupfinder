@@ -68,6 +68,11 @@ pub fn generate(seed: u64) -> Vec<File> {
     set.files
 }
 
+/// A small photo. Every number gives another one.
+pub fn numbered(n: u64) -> Vec<u8> {
+    jpeg(&blocks(0, 1000 + n), &[])
+}
+
 #[derive(Default)]
 struct Set {
     files: Vec<File>,
@@ -243,13 +248,15 @@ fn drawing(set: &mut Set, folder: &str, blocks: &Blocks) {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Exif {
-    big_endian: bool,
-    taken: Option<&'static str>,
-    camera: Option<&'static str>,
+pub(crate) struct Exif<'a> {
+    pub big_endian: bool,
+    pub taken: Option<&'a str>,
+    /// Parts of a second, with three digits.
+    pub taken_part: Option<&'a str>,
+    pub camera: Option<&'a str>,
     /// 0 leaves it out.
-    orientation: u16,
-    colour_space: u16,
+    pub orientation: u16,
+    pub colour_space: u16,
 }
 
 /// Camera details in TIFF form.
@@ -295,6 +302,7 @@ fn exif(details: &Exif) -> Vec<u8> {
     };
     let mut inner = Vec::new();
     inner.extend(details.taken.map(|taken| text(0x9003, taken)));
+    inner.extend(details.taken_part.map(|part| text(0x9291, part)));
     if details.colour_space != 0 {
         inner.push(short(0xA001, details.colour_space));
     }
@@ -322,7 +330,7 @@ fn exif(details: &Exif) -> Vec<u8> {
     .concat()
 }
 
-fn exif_segment(details: &Exif) -> Vec<u8> {
+pub(crate) fn exif_segment(details: &Exif) -> Vec<u8> {
     segment(0xE1, &[b"Exif\0\0", &exif(details)[..]].concat())
 }
 

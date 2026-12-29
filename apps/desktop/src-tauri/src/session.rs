@@ -218,7 +218,7 @@ impl Session {
                 return Err("Add a folder first.".into());
             }
             let throttle = Throttle::new(progress);
-            let show = |step: Progress| throttle.show(|| progress_text(step));
+            let show = |step: Progress| throttle.show(|| progress_text(options.kind, step));
             match scan(database, &options, &self.cancel, &show).map_err(message)? {
                 Outcome::Cancelled => Ok(None),
                 Outcome::Completed(report) => {
@@ -367,17 +367,21 @@ fn protected(database: &Database) -> Result<Vec<String>> {
     Ok(folders.iter().map(|path| display_path(path)).collect())
 }
 
-fn progress_text(progress: Progress) -> ProgressText {
+fn progress_text(kind: Kind, progress: Progress) -> ProgressText {
+    let (looked, what) = match kind {
+        Kind::Music => ("Listened to", "songs"),
+        Kind::Pictures => ("Looked at", "pictures"),
+    };
     let (text, done, total) = match progress {
         Progress::Finding { files } => (format!("Found {files} files"), 0, 0),
         Progress::Hashing { done, total } => {
             (format!("Checked {done} of {total} files"), done, total)
         }
         Progress::Fingerprinting { done, total } => {
-            (format!("Listened to {done} of {total} songs"), done, total)
+            (format!("{looked} {done} of {total} {what}"), done, total)
         }
         Progress::Comparing { done, total } => {
-            (format!("Compared {done} of {total} songs"), done, total)
+            (format!("Compared {done} of {total} {what}"), done, total)
         }
     };
     ProgressText { text, done, total }

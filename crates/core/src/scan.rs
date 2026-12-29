@@ -13,12 +13,14 @@ use dupfinder_audio::{
     AudioError, ITEM_SECS, NoteComparison, audio_hash, compare_notes, fingerprint,
     fingerprint_and_notes, notes,
 };
+use dupfinder_image::LookError;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::database::{Entry, Fingerprint, Stamp, StoredNotes};
+use crate::database::{Entry, Fingerprint, Stamp, StoredLook, StoredNotes};
 use crate::discover::discover;
-use crate::group::{self, AudioSet, Group, Hash, HashedFile, PhysicalFile, SoundMatch};
+use crate::group::{self, AudioSet, Group, Hash, HashedFile, Link, PhysicalFile, SoundMatch};
+use crate::looks::{self, Shown, find_similar};
 use crate::matching::{MIN_SECS, Match, find_matches, notes_match};
 use crate::names::{self, Names};
 use crate::{Database, Error, Kind, Level, Problem, ProblemKind, clues};
@@ -33,7 +35,7 @@ pub struct Options {
     pub folders: Vec<PathBuf>,
     /// Read every file again instead of trusting its size and modified time.
     pub rehash: bool,
-    /// Skip fingerprints, and with them Likely and Possible matches. Pictures have none.
+    /// Skip decoding, and with it Likely and Possible matches.
     pub fast: bool,
 }
 
@@ -55,6 +57,7 @@ pub struct Report {
     /// How many of them were read. The rest had stored hashes.
     pub files_read: usize,
     /// How many times a song was decoded. The rest had stored fingerprints and notes.
+    /// How many songs or pictures were decoded.
     pub songs_decoded: usize,
     pub groups: Vec<Group>,
     /// Pairs that may be versions of the same song.
@@ -108,25 +111,30 @@ pub fn scan(
     });
     let sets = group::audio_sets(hashed.collect(), &mut problems);
     let mut songs_decoded = 0;
-    let mut clues = vec![BTreeSet::new(); sets.len()];
-    let mut matches = Vec::new();
+    let mut links = Vec::new();
     let mut by_melody = Vec::new();
     if !options.fast && options.kind == Kind::Music {
         let songs = scan.fingerprint_songs(database, &sets, &entries, &mut problems)?;
         songs_decoded = songs.decoded;
-        matches = scan.compare_songs(&sets, &songs.fingerprints);
-        clues = version_clues(&sets, &songs.titles);
+        let matches = scan.compare_songs(&sets, &songs.fingerprints);
+        let clues = version_clues(&sets, &songs.titles);
         let pairs = similar_names(&sets, &songs, &matches);
         let (found, decoded) =
             scan.compare_melodies(database, &sets, &entries, pairs, &mut problems)?;
         songs_decoded += decoded;
         by_melody = found;
+        links = group::song_links(&clues, &matches);
+    }
+    if !options.fast && options.kind == Kind::Pictures {
+        let (found, decoded) = scan.compare_pictures(database, &sets, &entries, &mut problems)?;
+        songs_decoded = decoded;
+        links = found;
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Cancelled);
     }
 
-    let mut grouped = group::group(sets, &clues, &matches);
+    let mut grouped = group::group(sets, links);
     grouped.possible.extend(by_melody);
     grouped
         .possible
@@ -321,6 +329,90 @@ impl Scan<'_> {
         Ok(songs)
     }
 
+    /// Finds pictures that look alike. Also returns how many had to be decoded.
+    fn compare_pictures(
+        &self,
+        database: &mut Database,
+        sets: &[AudioSet],
+        entries: &HashMap<PathBuf, Entry>,
+        problems: &mut Vec<Problem>,
+    ) -> Result<(Vec<Link>, usize), Error> {
+        let wanted: HashSet<Hash> = sets.iter().map(|set| set.audio_hash).collect();
+        let mut looks = database.looks(&wanted)?;
+        // For pictures, the title of an entry is the time when it was taken.
+        let mut taken: HashMap<PathBuf, String> = entries
+            .iter()
+            .filter_map(|(path, entry)| Some((path.clone(), entry.title.clone()?)))
+            .collect();
+        let missing: Vec<&AudioSet> = sets
+            .iter()
+            .filter(|set| {
+                !looks.contains_key(&set.audio_hash)
+                    || set.files().any(|file| !taken.contains_key(&file.path))
+            })
+            .collect();
+        let known: HashSet<Hash> = looks.keys().copied().collect();
+        let mut decoded = 0;
+        let (mut unsaved_looks, mut unsaved_times) = (Vec::new(), Vec::new());
+        self.run(
+            &missing,
+            |done, total| Progress::Fingerprinting { done, total },
+            |set| look_at(set, entries, !known.contains(&set.audio_hash)),
+            |result| {
+                problems.extend(result.problems);
+                taken.extend(result.taken.iter().cloned());
+                unsaved_times.extend(result.taken);
+                if let Some((hash, look)) = result.look {
+                    decoded += 1;
+                    unsaved_looks.push((hash, look.clone()));
+                    looks.insert(hash, look);
+                }
+                if unsaved_looks.len() + unsaved_times.len() >= BATCH {
+                    database.save_looks(&unsaved_looks)?;
+                    database.save_titles(&unsaved_times)?;
+                    unsaved_looks.clear();
+                    unsaved_times.clear();
+                }
+                Ok(())
+            },
+        )?;
+        database.save_looks(&unsaved_looks)?;
+        database.save_titles(&unsaved_times)?;
+
+        let mut pictures = Vec::new();
+        for (position, set) in sets.iter().enumerate() {
+            match looks.get(&set.audio_hash) {
+                Some(Ok(Some(look))) => {
+                    let times = set.files().filter_map(|file| taken.get(&file.path));
+                    let times = times.map(String::as_str).filter(|time| !time.is_empty());
+                    let names = set
+                        .files()
+                        .flat_map(|file| std::iter::once(&file.path).chain(&file.other_names));
+                    pictures.push(Shown {
+                        set: position,
+                        look,
+                        taken: times.collect(),
+                        names: names.map(|path| looks::name_of(path)).collect(),
+                    });
+                }
+                Some(Err(reason)) => {
+                    let detail = format!("{reason}, so only exact copies were searched");
+                    let path = &set.first().path;
+                    problems.push(Problem::new(path, ProblemKind::Undecodable, detail));
+                }
+                _ => {}
+            }
+        }
+        let done = AtomicUsize::new(0);
+        let total = pictures.len();
+        let picture_done = || {
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            (self.progress)(Progress::Comparing { done, total });
+        };
+        let find = || find_similar(&pictures, self.cancel, &picture_done);
+        Ok((self.pool.install(find), decoded))
+    }
+
     /// Returns matches between positions in `sets`.
     fn compare_songs(
         &self,
@@ -409,6 +501,63 @@ impl Scan<'_> {
         )?;
         Ok((found, decoded))
     }
+}
+
+/// What opening the pictures of one set finds out.
+#[derive(Default)]
+struct PictureResult {
+    taken: Vec<(PathBuf, String)>,
+    look: Option<(Hash, StoredLook)>,
+    problems: Vec<Problem>,
+}
+
+/// Reads when each file in a set was taken, and what the picture looks like if needed.
+fn look_at(set: &AudioSet, entries: &HashMap<PathBuf, Entry>, decode: bool) -> PictureResult {
+    let mut result = PictureResult::default();
+    let first = &set.first().path;
+    for file in set.files() {
+        let path = &file.path;
+        let Some(entry) = entries.get(path) else {
+            continue;
+        };
+        let decode = decode && path == first;
+        if entry.title.is_some() && !decode {
+            continue;
+        }
+        let read = || -> io::Result<_> {
+            let open = File::open(path)?;
+            let details = dupfinder_image::read_details(&mut io::BufReader::new(&open));
+            let taken = details.unwrap_or_default().taken.unwrap_or_default();
+            // A decoder bug triggered by one odd file must not end the scan.
+            let look =
+                decode.then(|| catch_unwind(AssertUnwindSafe(|| dupfinder_image::look(&open))));
+            let look = match look {
+                None => None,
+                Some(Ok(Ok(look))) => Some(Ok(look)),
+                Some(Ok(Err(LookError::Invalid(reason)))) => Some(Err(reason)),
+                Some(Ok(Err(LookError::Io(e)))) => return Err(e),
+                Some(Err(_)) => Some(Err("cannot be opened".to_owned())),
+            };
+            // The results must belong to the file that was hashed.
+            Ok((taken, look, stamp(&open.metadata()?)? == entry.stamp))
+        };
+        match read() {
+            Ok((taken, look, true)) => {
+                result.taken.push((path.clone(), taken));
+                result.look = result.look.or(look.map(|look| (set.audio_hash, look)));
+            }
+            Ok((_, _, false)) => {
+                let detail = "the file changed during the scan";
+                let problem = Problem::new(path, ProblemKind::Changed, detail);
+                result.problems.push(problem);
+            }
+            Err(e) => {
+                let problem = Problem::new(path, ProblemKind::Unreadable, e);
+                result.problems.push(problem);
+            }
+        }
+    }
+    result
 }
 
 /// Two songs, as positions in the list of audio sets, and the title they share.

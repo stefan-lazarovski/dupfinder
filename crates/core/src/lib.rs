@@ -5,6 +5,7 @@ mod clues;
 mod database;
 mod discover;
 mod group;
+mod looks;
 pub mod matching;
 mod names;
 mod recommend;

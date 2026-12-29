@@ -5,6 +5,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use dupfinder_audio::{FINGERPRINT_VERSION, NOTES_VERSION, Notes};
+use dupfinder_image::{LOOK_VERSION, Look};
 use dupfinder_platform::{path_from_bytes, path_to_bytes};
 use rusqlite::{Connection, params};
 
@@ -12,7 +13,7 @@ use crate::group::Hash;
 use crate::{Error, Kind, Problem, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -78,6 +79,15 @@ CREATE TABLE matches (
     coverage REAL NOT NULL,
     error    REAL NOT NULL,
     reason   TEXT NOT NULL
+);
+";
+
+const UPGRADE_TO_6: &str = "
+CREATE TABLE looks (
+    picture_hash BLOB PRIMARY KEY,
+    version      INTEGER NOT NULL, -- how it was calculated
+    look         BLOB,             -- NULL if there is nothing to compare
+    invalid      TEXT              -- the reason, if the picture cannot be opened
 );
 ";
 
@@ -207,7 +217,7 @@ pub struct Entry {
     pub file_hash: Hash,
     /// The hash of the audio or picture, or the reason there is none.
     pub audio: Result<Hash, String>,
-    /// The title in the tags, if it was read already.
+    /// The title in the tags, if it was read already. For pictures, when it was taken.
     pub title: Option<String>,
 }
 
@@ -216,6 +226,10 @@ pub type Fingerprint = Result<Vec<u32>, String>;
 
 /// Notes, or the reason there are none.
 pub type StoredNotes = Result<Notes, String>;
+
+/// What a picture looks like, or the reason why it cannot be opened. `None` if there is nothing
+/// to compare.
+pub type StoredLook = Result<Option<Look>, String>;
 
 /// Only one program at a time can have it open. Otherwise `cleanup::recover` in a second program
 /// could settle a move that the first one is still making.
@@ -270,7 +284,10 @@ impl Database {
             if version < 4 {
                 transaction.execute_batch(UPGRADE_TO_4)?;
             }
-            transaction.execute_batch(UPGRADE_TO_5)?;
+            if version < 5 {
+                transaction.execute_batch(UPGRADE_TO_5)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_6)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -411,6 +428,50 @@ impl Database {
             transaction.execute(
                 "INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3, ?4)",
                 params![hash, NOTES_VERSION, bytes, notes.as_ref().err()],
+            )?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    /// Loads the stored looks of the given pictures.
+    pub(crate) fn looks(&self, wanted: &HashSet<Hash>) -> Result<HashMap<Hash, StoredLook>, Error> {
+        let mut query = self
+            .0
+            .prepare("SELECT picture_hash, look, invalid FROM looks WHERE version = ?1")?;
+        let mut rows = query.query([LOOK_VERSION])?;
+        let mut found = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let hash: Hash = row.get(0)?;
+            if !wanted.contains(&hash) {
+                continue;
+            }
+            let look = row.get_ref(1)?.as_blob_or_null().unwrap_or_default();
+            let look = match (look, row.get::<_, Option<String>>(2)?) {
+                (_, Some(reason)) => Err(reason),
+                (None, None) => Ok(None),
+                (Some(bytes), None) => match Look::from_bytes(bytes) {
+                    Some(look) => Ok(Some(look)),
+                    // An unreadable one is calculated again.
+                    None => continue,
+                },
+            };
+            found.insert(hash, look);
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn save_looks(&mut self, looks: &[(Hash, StoredLook)]) -> Result<(), Error> {
+        let transaction = self.0.transaction()?;
+        for (hash, look) in looks {
+            let bytes = look.as_ref().ok().and_then(Option::as_ref);
+            transaction.execute(
+                "INSERT OR REPLACE INTO looks VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    hash,
+                    LOOK_VERSION,
+                    bytes.map(Look::to_bytes),
+                    look.as_ref().err()
+                ],
             )?;
         }
         Ok(transaction.commit()?)

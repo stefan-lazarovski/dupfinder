@@ -235,7 +235,10 @@ impl Builder<'_> {
             artist: details.and_then(|d| d.artist.clone()),
             width: details.map_or(0, |d| d.width),
             height: details.map_or(0, |d| d.height),
-            taken: details.and_then(|d| d.taken.clone()),
+            taken: details.and_then(|d| d.taken.as_ref()).map(|taken| {
+                // Without the parts of a second.
+                taken.split('.').next().unwrap_or(taken).to_owned()
+            }),
             protected: details.is_some_and(|d| d.protected),
             available: details.is_some(),
             removable: false,

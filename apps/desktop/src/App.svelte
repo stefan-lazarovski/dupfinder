@@ -172,12 +172,7 @@
     const sizes = new Map(results ? allFiles(results).map((file) => [file.id, file.size]) : [])
     return [...ticked].reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
   })
-  /** Pictures have no weaker levels yet. */
-  let levels = $derived<Level[]>(
-    kind === 'pictures'
-      ? ['identical', 'same_audio']
-      : ['identical', 'same_audio', 'likely', 'possible'],
-  )
+  const levels: Level[] = ['identical', 'same_audio', 'likely', 'possible']
 </script>
 
 {#snippet tabButton(name: Tab, label: string)}
@@ -296,8 +291,9 @@
         {:else}
           {#if filter === 'possible'}
             <p class="hint">
-              These may be different versions of a song. Listen, and remove them in Explorer if you
-              want to.
+              {kind === 'pictures'
+                ? 'These may be different pictures. Click one to compare them, and remove one in Explorer if you want to.'
+                : 'These may be different versions of a song. Listen, and remove them in Explorer if you want to.'}
             </p>
           {/if}
           <GroupList
@@ -430,8 +426,10 @@
     {/if}
     {#if likely > 0}
       <p>
-        <b>{count(likely, 'file')}</b> only sounded the same as the copy you keep. Listen first if you
-        have not.
+        <b>{count(likely, 'file')}</b>
+        {kind === 'pictures'
+          ? 'only looked the same as the copy you keep. Compare them first if you have not.'
+          : 'only sounded the same as the copy you keep. Listen first if you have not.'}
       </p>
     {/if}
     <SkippedList {skipped} />

@@ -50,6 +50,10 @@ impl Level {
             }
             Self::Identical => "the files have the same contents",
             Self::SameAudio => "the MP3 audio data is the same, only tags or headers differ",
+            Self::Likely if kind == Kind::Pictures => {
+                "the pictures look the same, but their data differs"
+            }
+            Self::Possible if kind == Kind::Pictures => "the pictures look similar",
             Self::Likely => "the whole songs sound the same",
             Self::Possible => "parts of the songs sound the same",
         }
@@ -92,7 +96,7 @@ impl AudioSet {
     }
 }
 
-/// A match between two songs that are not the same MP3 audio data.
+/// A match between two songs, or two pictures, that do not have the same data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundMatch {
     /// The first file of each audio set stands for the others.
@@ -100,9 +104,10 @@ pub struct SoundMatch {
     pub b: PathBuf,
     pub level: Level,
     /// Share of the longer song that matches at one alignment, from 0 to 1. For a match by
-    /// melody, the share of the shorter song.
+    /// melody, the share of the shorter song. For pictures, how closely light and dark agree.
     pub coverage: f32,
-    /// Average number of differing fingerprint bits, out of 32. `None` for a match by melody.
+    /// Average number of differing fingerprint bits, out of 32. `None` for a match by
+    /// melody, and for pictures.
     pub error: Option<f32>,
     pub reason: String,
 }
@@ -204,39 +209,67 @@ pub struct Grouped {
     pub hard_links: Vec<PhysicalFile>,
 }
 
-/// Builds the groups. `clues` holds the version clues of each set, and the matches refer to
-/// positions in `sets`.
-pub fn group(sets: Vec<AudioSet>, clues: &[BTreeSet<&'static str>], matches: &[Match]) -> Grouped {
-    let mut likely = Vec::new();
-    let mut possible = Vec::new();
-    for found in matches {
+/// A match between two sets, named by their positions.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub a: usize,
+    pub b: usize,
+    /// Likely or Possible.
+    pub level: Level,
+    /// The best matches, with the smallest difference, are grouped first.
+    pub difference: f32,
+    pub coverage: f32,
+    pub error: Option<f32>,
+    pub reason: String,
+}
+
+/// Turns matches between songs into links. `clues` holds the version clues of each set.
+pub fn song_links(clues: &[BTreeSet<&'static str>], matches: &[Match]) -> Vec<Link> {
+    let link = |found: &Match| {
         let differing = clues::differing(&clues[found.a], &clues[found.b]);
-        match found.level() {
-            Some(Level::Likely) if differing.is_empty() => likely.push(found),
-            Some(Level::Likely) => {
+        let (level, note) = match found.level()? {
+            Level::Likely if !differing.is_empty() => {
                 let words = differing.join(", ");
-                possible.push((found, format!(", but only one is called: {words}")));
+                (
+                    Level::Possible,
+                    format!(", but only one is called: {words}"),
+                )
             }
-            Some(_) => possible.push((found, String::new())),
-            None => {}
-        }
-    }
+            level => (level, String::new()),
+        };
+        Some(Link {
+            a: found.a,
+            b: found.b,
+            level,
+            difference: found.comparison.error,
+            coverage: found.comparison.coverage,
+            error: Some(found.comparison.error),
+            reason: describe(found) + &note,
+        })
+    };
+    matches.iter().filter_map(link).collect()
+}
+
+/// Builds the groups. The links refer to positions in `sets`.
+pub fn group(sets: Vec<AudioSet>, links: Vec<Link>) -> Grouped {
+    let (mut likely, mut possible): (Vec<Link>, Vec<Link>) = links
+        .into_iter()
+        .partition(|link| link.level == Level::Likely);
 
     let groups = join(sets.len(), &mut likely);
     let mut grouped = Grouped::default();
     let mut in_group = vec![Vec::new(); sets.len()];
-    for found in likely {
+    for mut found in likely {
         if groups[found.a] == groups[found.b] {
-            let details = describe(&sets, found, Level::Likely, "");
-            in_group[groups[found.a]].push(details);
+            in_group[groups[found.a]].push(sound_match(&sets, found));
         } else {
-            let note = ", but the files that match one do not all match the other".to_owned();
-            possible.push((found, note));
+            found.level = Level::Possible;
+            found.reason += ", but the files that match one do not all match the other";
+            possible.push(found);
         }
     }
-    for (found, note) in possible {
-        let details = describe(&sets, found, Level::Possible, &note);
-        grouped.possible.push(details);
+    for found in possible {
+        grouped.possible.push(sound_match(&sets, found));
     }
     grouped
         .possible
@@ -263,9 +296,9 @@ pub fn group(sets: Vec<AudioSet>, clues: &[BTreeSet<&'static str>], matches: &[M
 
 /// Returns a group number for each set. Two groups are only joined if every set in one is a
 /// Likely match with every set in the other, so a chain of matches cannot link different songs.
-fn join(count: usize, likely: &mut [&Match]) -> Vec<usize> {
+fn join(count: usize, likely: &mut [Link]) -> Vec<usize> {
     likely.sort_by(|x, y| {
-        let errors = x.comparison.error.total_cmp(&y.comparison.error);
+        let errors = x.difference.total_cmp(&y.difference);
         errors.then((x.a, x.b).cmp(&(y.a, y.b)))
     });
     let pairs: HashSet<(usize, usize)> = likely.iter().map(|m| (m.a, m.b)).collect();
@@ -291,25 +324,28 @@ fn join(count: usize, likely: &mut [&Match]) -> Vec<usize> {
     group
 }
 
-fn describe(sets: &[AudioSet], found: &Match, level: Level, note: &str) -> SoundMatch {
+fn sound_match(sets: &[AudioSet], link: Link) -> SoundMatch {
+    SoundMatch {
+        a: sets[link.a].first().path.clone(),
+        b: sets[link.b].first().path.clone(),
+        level: link.level,
+        coverage: link.coverage,
+        error: link.error,
+        reason: link.reason,
+    }
+}
+
+fn describe(found: &Match) -> String {
     let comparison = &found.comparison;
     // Rounded down, so 100% really is everything.
     let percent = |share: f32| (share * 100.0).floor();
-    let what = if found.level() == Some(Level::Likely) {
+    if found.level() == Some(Level::Likely) {
         let share = percent(comparison.coverage);
         format!("{share}% of the longer song sounds the same")
     } else {
         let seconds = comparison.matched_items as f32 * ITEM_SECS;
         let share = percent(comparison.shorter_share);
         format!("{seconds:.0} seconds sound the same, {share}% of the shorter song")
-    };
-    SoundMatch {
-        a: sets[found.a].first().path.clone(),
-        b: sets[found.b].first().path.clone(),
-        level,
-        coverage: comparison.coverage,
-        error: Some(comparison.error),
-        reason: what + note,
     }
 }
 
@@ -347,7 +383,10 @@ mod tests {
     fn a_chain_does_not_make_one_group() {
         // 0-1 and 1-2 match, 0-2 does not. The better match wins.
         let clues = vec![BTreeSet::new(); 3];
-        let grouped = group(sets(3), &clues, &[likely(0, 1, 2.0), likely(1, 2, 1.0)]);
+        let grouped = group(
+            sets(3),
+            song_links(&clues, &[likely(0, 1, 2.0), likely(1, 2, 1.0)]),
+        );
         assert_eq!(sizes(&grouped), [2]);
         assert_eq!(grouped.groups[0].matches[0].a, PathBuf::from("1.mp3"));
         assert_eq!(grouped.possible.len(), 1);
@@ -361,7 +400,7 @@ mod tests {
         for a in 0..4 {
             matches.extend((a + 1..4).map(|b| likely(a, b, 0.5)));
         }
-        let grouped = group(sets(4), &clues, &matches);
+        let grouped = group(sets(4), song_links(&clues, &matches));
         assert_eq!(sizes(&grouped), [4]);
         assert_eq!(grouped.groups[0].matches.len(), 6);
         assert!(grouped.possible.is_empty());
@@ -372,14 +411,14 @@ mod tests {
         let remix = BTreeSet::from(["remix"]);
         let plain = BTreeSet::new();
         let matches = [likely(0, 1, 0.1)];
-        let grouped = group(sets(2), &[remix.clone(), plain], &matches);
+        let grouped = group(sets(2), song_links(&[remix.clone(), plain], &matches));
         assert!(grouped.groups.is_empty());
         assert!(
             grouped.possible[0]
                 .reason
                 .ends_with("only one is called: remix")
         );
-        let grouped = group(sets(2), &[remix.clone(), remix], &matches);
+        let grouped = group(sets(2), song_links(&[remix.clone(), remix], &matches));
         assert_eq!(sizes(&grouped), [2]);
     }
 }

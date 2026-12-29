@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+image_hasher = "4.0.2"
 
 [dev-dependencies]
 xtask = { path = "../../xtask" }

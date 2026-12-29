@@ -276,3 +276,61 @@ fn matches(prints: &[Vec<u32>]) -> HashMap<(usize, usize), Comparison> {
         .map(|found| ((found.a, found.b), found.comparison))
         .collect()
 }
+
+/// Prints how different copies and look-alikes of generated pictures are.
+pub fn looks(seeds: &[u64]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let mut kinds: BTreeMap<String, Vec<(u32, dupfinder_image::Comparison)>> = BTreeMap::new();
+    let path = std::env::temp_dir().join(format!("dupfinder-tune-{}", std::process::id()));
+    for &seed in seeds {
+        let mut pictures = Vec::new();
+        for file in crate::looks::generate(seed, 20)? {
+            std::fs::write(&path, &file.bytes)?;
+            match dupfinder_image::look(&std::fs::File::open(&path)?) {
+                Ok(Some(look)) => pictures.push((file, look)),
+                Ok(None) => println!("nothing to compare: {}", file.path),
+                Err(_) => println!("cannot be opened: {}", file.path),
+            }
+        }
+        for (i, (a, x)) in pictures.iter().enumerate() {
+            for (b, y) in &pictures[i + 1..] {
+                let name = |path: &str| path.split_once('/').map(|(_, name)| name.to_owned());
+                let kind = if a.scene != b.scene {
+                    "other scene".to_owned()
+                } else if a.look == b.look {
+                    format!("copy {}", name(&b.path).unwrap_or_default())
+                } else {
+                    format!("look-alike {}", name(&b.path).unwrap_or_default())
+                };
+                let bits = (x.hash ^ y.hash).count_ones();
+                kinds.entry(kind).or_default().push((bits, x.compare(y)));
+            }
+        }
+    }
+    std::fs::remove_file(path)?;
+    println!(
+        "smallest, middle and largest value of: bits, average, worst, worst brightness, pattern, \
+         colourfulness"
+    );
+    for (kind, found) in kinds {
+        print!("{kind:34} {:6}", found.len());
+        type Value = fn(&(u32, dupfinder_image::Comparison)) -> f32;
+        let values: [Value; 6] = [
+            |found| found.0 as f32,
+            |found| found.1.average,
+            |found| found.1.worst,
+            |found| found.1.worst_brightness,
+            |found| found.1.pattern,
+            |found| found.1.colourfulness,
+        ];
+        for value in values {
+            let mut all: Vec<f32> = found.iter().map(value).collect();
+            all.sort_by(f32::total_cmp);
+            let (first, last) = (all[0], all[all.len() - 1]);
+            print!(" | {first:5.2} {:5.2} {last:5.2}", all[all.len() / 2]);
+        }
+        println!();
+    }
+    Ok(())
+}

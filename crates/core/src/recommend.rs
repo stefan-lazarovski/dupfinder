@@ -18,6 +18,7 @@ use crate::Kind;
 #[derive(Clone, Debug, Default)]
 pub struct Details {
     pub kind: Kind,
+    pub size: u64,
     pub path: PathBuf,
     pub protected: bool,
     pub modified_ns: i64,
@@ -67,6 +68,7 @@ fn read_picture(path: &Path) -> Option<Details> {
         .unwrap_or_default();
     Some(Details {
         kind: Kind::Pictures,
+        size: std::fs::metadata(path).map_or(0, |metadata| metadata.len()),
         tags: picture.details,
         width: picture.width,
         height: picture.height,
@@ -144,10 +146,18 @@ fn compare(a: &Details, b: &Details, same_audio: bool) -> (Ordering, &'static st
     } else {
         b.bitrate.cmp(&a.bitrate)
     };
+    let pixels = |details: &Details| u64::from(details.width) * u64::from(details.height);
+    let (pixels, size) = if same_audio || a.kind == Kind::Music {
+        (Ordering::Equal, Ordering::Equal)
+    } else {
+        (pixels(b).cmp(&pixels(a)), b.size.cmp(&a.size))
+    };
     [
         (b.protected.cmp(&a.protected), "it is in a protected folder"),
         (b.companion.cmp(&a.companion), "another file belongs to it"),
         (bitrate, "it has a higher bitrate"),
+        (pixels, "it has more pixels"),
+        (size, "it is a larger file"),
         (b.tags.cmp(&a.tags), more_details),
         (
             has_copy_mark(&a.path).cmp(&has_copy_mark(&b.path)),

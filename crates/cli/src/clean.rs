@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dupfinder_core::cleanup::{self, Changes, Plan, Skipped};
-use dupfinder_core::{Database, Level, display_path};
+use dupfinder_core::{Database, Kind, Level, display_path};
 
 use crate::{Args, Result, print};
 
@@ -131,11 +131,15 @@ fn describe_skipped<'a>(skipped: impl IntoIterator<Item = &'a Skipped>) -> Strin
 }
 
 fn describe(plan: &Plan) -> String {
+    let (what, check) = match plan.kind {
+        Kind::Music => ("song", "Listen"),
+        Kind::Pictures => ("picture", "Look"),
+    };
     let mut text = String::new();
     for planned in &plan.moves {
         let level = match planned.level {
-            Level::Likely => "likely the same song".to_owned(),
-            Level::Possible => "possibly the same song".to_owned(),
+            Level::Likely => format!("likely the same {what}"),
+            Level::Possible => format!("possibly the same {what}"),
             level => level.name(plan.kind).to_lowercase(),
         };
         text += &format!("move  {}\n", display_path(&planned.path));
@@ -143,7 +147,9 @@ fn describe(plan: &Plan) -> String {
         text += &format!("      {level}; kept because {}\n\n", planned.reason);
     }
     if !plan.suggestions.is_empty() {
-        text += "Likely the same song. Listen first, then use --remove FILE to move one:\n";
+        text += &format!(
+            "Likely the same {what}. {check} first, then use --remove FILE to move one:\n"
+        );
         for suggestion in &plan.suggestions {
             text += &format!("  better  {}\n", display_path(&suggestion.keep));
             for (other, reason) in &suggestion.others {

@@ -38,7 +38,14 @@ pub fn to_text(report: &Report) -> String {
         line(String::new());
     }
     if !report.possible.is_empty() {
-        line("Possible matches. Listen before deciding, they may be different versions:".into());
+        line(match report.kind {
+            Kind::Music => {
+                "Possible matches. Listen before deciding, they may be different versions:".into()
+            }
+            Kind::Pictures => {
+                "Possible matches. Look before deciding, they may be different pictures:".into()
+            }
+        });
         for found in &report.possible {
             line(format!("  {}", display_path(&found.a)));
             line(format!("  {}", display_path(&found.b)));

@@ -381,19 +381,19 @@ fn a_crash_at_any_step_loses_nothing() {
 
 #[test]
 fn an_upgrade_keeps_the_undo_log() {
-    for (version, missing) in [(3, "DROP TABLE notes;"), (4, "")] {
+    let to_4 = "DROP TABLE looks; DROP TABLE last_scan;
+        ALTER TABLE scanned_folders RENAME TO new_folders;
+        CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
+        INSERT INTO scanned_folders SELECT path FROM new_folders;
+        DROP TABLE new_folders;";
+    let to_3 = format!("{to_4} DROP TABLE notes;");
+    for (version, undo) in [(3, to_3.as_str()), (4, to_4), (5, "DROP TABLE looks;")] {
         let (fixture, _, extra) = two_copies();
         fixture.apply(&fixture.plan(&[]));
         // Take the database back to an older version.
         let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
-        old.execute_batch(&format!(
-            "{missing} DROP TABLE last_scan;
-             ALTER TABLE scanned_folders RENAME TO new_folders;
-             CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
-             INSERT INTO scanned_folders SELECT path FROM new_folders;
-             DROP TABLE new_folders; PRAGMA user_version = {version};"
-        ))
-        .unwrap();
+        old.execute_batch(&format!("{undo} PRAGMA user_version = {version};"))
+            .unwrap();
         drop(old);
         assert_eq!(fixture.in_quarantine(), 1);
         assert_eq!(fixture.restore_all().done, [extra]);
@@ -440,6 +440,40 @@ fn pictures_are_moved_and_restored() {
     assert_eq!(fixture.files().len(), before.len());
     assert_eq!(fixture.restore_all().done.len(), 3);
     assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn the_largest_similar_picture_is_suggested() {
+    let fixture = Fixture::new();
+    let files = xtask::looks::generate(1, 1).unwrap();
+    let write = |name: &str, path: &str| {
+        let file = files.iter().find(|file| file.path == path).unwrap();
+        fixture.write(name, &file.bytes)
+    };
+    let half = write("half.jpg", "scene0/copies/half.jpg");
+    let whole = write("whole.webp", "scene0/copies/whole.webp");
+    let worse = write("worse.jpg", "scene0/copies/worse.jpg");
+    fixture.scan_kind(Kind::Pictures);
+    let plan = fixture.plan(&[]);
+    assert!(plan.moves.is_empty(), "nothing similar may be selected");
+    let suggestion = &plan.suggestions[0];
+    assert_eq!(suggestion.keep, whole);
+    let mut others = suggestion.others.clone();
+    others.sort();
+    assert_eq!(
+        others,
+        [
+            (half.clone(), "it has more pixels"),
+            (worse, "it is a larger file")
+        ]
+    );
+    // The user can choose it.
+    let chosen = fixture.plan(&[&half]);
+    assert_eq!(
+        (chosen.moves[0].level, &chosen.moves[0].keep),
+        (Level::Likely, &whole)
+    );
+    assert_eq!(fixture.apply(&chosen).done, [half]);
 }
 
 #[test]

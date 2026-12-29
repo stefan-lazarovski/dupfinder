@@ -42,6 +42,10 @@ fn reads_the_details() {
 #[test]
 fn details_are_the_same_without_the_picture_data() {
     for file in pictures::generate(1) {
+        // For other formats, only the quick way knows the size.
+        if file.kind == Kind::ExactOnly {
+            continue;
+        }
         let expected = read(&file.bytes).map(|picture| Picture {
             hash: None,
             ..picture
@@ -71,6 +75,65 @@ fn survives_damage() {
             }
         }
     }
+}
+
+fn look_at(bytes: &[u8]) -> Result<Option<Look>, String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("dupfinder-look-{}-{id}", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let result = look(&std::fs::File::open(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+    result.map_err(|e| match e {
+        LookError::Io(e) => e.to_string(),
+        LookError::Invalid(reason) => reason,
+    })
+}
+
+#[test]
+fn damaged_pictures_do_not_crash() {
+    let set = pictures::generate(1);
+    for name in ["photo1/IMG_0001.jpg", "drawing1/with details.png"] {
+        let file = set.iter().find(|file| file.path == name).unwrap();
+        assert!(look_at(&file.bytes).unwrap().is_some());
+        for at in (0..file.bytes.len()).step_by(file.bytes.len() / 150) {
+            let _ = look_at(&file.bytes[..at]);
+            let mut bytes = file.bytes.clone();
+            bytes[at] ^= 0xFF;
+            let _ = look_at(&bytes);
+        }
+    }
+}
+
+#[test]
+fn animations_and_icons_are_noticed() {
+    use image::codecs::gif::GifEncoder;
+    let frame = |shift: u32| {
+        let paint = |x: u32, y: u32| image::Rgba([(x * 2) as u8, (y * 2) as u8, shift as u8, 255]);
+        image::Frame::new(image::RgbaImage::from_fn(100, 80, paint))
+    };
+    for frames in 1..=2 {
+        let mut bytes = Vec::new();
+        let mut encoder = GifEncoder::new(&mut bytes);
+        encoder
+            .encode_frames((0..frames).map(|n| frame(n * 200)))
+            .unwrap();
+        drop(encoder);
+        let found = look_at(&bytes).unwrap().unwrap();
+        assert_eq!(
+            (found.width, found.height, found.has_more),
+            (100, 80, frames == 2)
+        );
+        assert_eq!(Look::from_bytes(&found.to_bytes()), Some(found));
+    }
+    let mut icon = std::io::Cursor::new(Vec::new());
+    let picture = image::imageops::resize(frame(0).buffer(), 32, 32, image::imageops::Nearest);
+    picture
+        .write_to(&mut icon, image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(look_at(icon.get_ref()), Ok(None));
+    assert_eq!(look_at(b"\0\0\0\x18ftypheic"), Ok(None));
 }
 
 /// Whatever changes in the picture data also changes the hash.

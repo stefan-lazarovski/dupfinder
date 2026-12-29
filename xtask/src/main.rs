@@ -4,13 +4,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xtask::{Result, pictures, testset, tune};
+use xtask::{Result, looks, pictures, testset, tune};
 
 const USAGE: &str = "Usage:
   cargo xtask testset [--out DIR] [--seed N]
       Generates a labelled MP3 collection. Default folder: target/testset, default seed: 1.
   cargo xtask pictures DIR
       Writes the labelled test pictures to a new folder.
+  cargo xtask looks DIR [SEED]
+      Writes detailed pictures with copies and look-alikes to a new folder.
+  cargo xtask tune-looks [SEED...]
+      Prints how different copies and look-alikes are. Default seeds: 1 2 3.
   cargo xtask tune [SEED...]
       Prints fingerprint scores for generated songs. Default seeds: 1 2 3.
   cargo xtask tune --real DIR
@@ -30,7 +34,22 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|task| task.to_str()) {
         Some("testset") => run_testset(args),
-        Some("pictures") => write_pictures(args.next().ok_or(USAGE)?.as_ref()),
+        Some("pictures") => {
+            let folder = args.next().ok_or(USAGE)?;
+            let files = pictures::generate(1).into_iter();
+            write_files(folder.as_ref(), files.map(|file| (file.path, file.bytes)))
+        }
+        Some("looks") => {
+            let folder = args.next().ok_or(USAGE)?;
+            let seed = args.next().map_or(Ok(1), |seed| number(&seed))?;
+            let files = looks::generate(seed, 20)?;
+            let files = files.into_iter().map(|file| (file.path, file.bytes));
+            write_files(folder.as_ref(), files)
+        }
+        Some("tune-looks") => {
+            let seeds = args.map(|seed| number(&seed)).collect::<Result<Vec<_>>>()?;
+            tune::looks(if seeds.is_empty() { &[1, 2, 3] } else { &seeds })
+        }
         Some("tune") => run_tune(args),
         _ => Err(USAGE.into()),
     }
@@ -70,12 +89,12 @@ fn run_testset(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     Ok(())
 }
 
-fn write_pictures(folder: &Path) -> Result<()> {
+fn write_files(folder: &Path, files: impl Iterator<Item = (String, Vec<u8>)>) -> Result<()> {
     std::fs::create_dir(folder)?;
-    for file in pictures::generate(1) {
-        let path = folder.join(file.path);
+    for (path, bytes) in files {
+        let path = folder.join(path);
         std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
-        std::fs::write(path, file.bytes)?;
+        std::fs::write(path, bytes)?;
     }
     Ok(())
 }
