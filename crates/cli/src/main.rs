@@ -1,35 +1,87 @@
 //! Command-line app.
 
-use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+mod clean;
+mod output;
+
+use std::ffi::OsString;
+use std::io::{ErrorKind, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dupfinder_core::{
-    AudioSet, Database, Group, Level, Options, Outcome, PhysicalFile, Problem, Progress, Report,
-    SoundMatch, display_path, scan,
-};
-use serde_json::{Value, json};
+use dupfinder_core::{Database, Options, Outcome, Progress, cleanup, display_path, scan};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: dupfinder scan <folder>... [options]
+const USAGE: &str = "Finds duplicate MP3 files, also at other bitrates.
 
-Finds duplicate MP3 files, also at other bitrates. Never changes your files.
+Usage: dupfinder <command> [--db FILE]
 
-Options:
-  --fast       Skip Likely and Possible matches, which need every song to be decoded once
-  --json       Print the result as JSON
-  --rehash     Read every file again instead of reusing stored results
-  --db FILE    Use another database file";
+  scan FOLDER...            Find duplicates. Never changes your files.
+      --fast                Skip Likely and Possible matches, which need decoding
+      --json                Print the result as JSON
+      --rehash              Read every file again instead of reusing stored results
+  clean                     Show which duplicates of the last scan would be moved
+      --remove FILE         Move just this file. Can be used more than once
+      --apply               Move them to quarantine
+  quarantine list           Show the files in quarantine
+  quarantine restore FILE...
+  quarantine restore --all  Move files back to where they were
+  quarantine empty          Delete the files in quarantine for good. Asks first
+  protect [FOLDER]          Never move files in this folder. Without FOLDER, list them
+  unprotect FOLDER
 
-struct Args {
-    options: Options,
-    json: bool,
-    database: Option<PathBuf>,
+  --db FILE                 Use another database file";
+
+/// Arguments left to parse.
+pub struct Args(Vec<OsString>);
+
+impl Args {
+    /// Removes a flag, and returns whether it was there.
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|arg| arg != name);
+        self.0.len() < before
+    }
+
+    /// Removes each `name VALUE` and returns the values.
+    fn values(&mut self, name: &str) -> Result<Vec<PathBuf>> {
+        let mut values = Vec::new();
+        while let Some(at) = self.0.iter().position(|arg| arg == name) {
+            if at + 1 >= self.0.len() {
+                return Err(format!("{name} needs a value").into());
+            }
+            values.push(PathBuf::from(self.0.remove(at + 1)));
+            self.0.remove(at);
+        }
+        Ok(values)
+    }
+
+    /// Removes and returns the first word.
+    fn word(&mut self) -> Option<String> {
+        let word = self.0.first()?.to_str()?.to_owned();
+        self.0.remove(0);
+        Some(word)
+    }
+
+    /// Everything that is left, which must not be an unknown option.
+    fn paths(self) -> Result<Vec<PathBuf>> {
+        for arg in &self.0 {
+            if arg.as_encoded_bytes().starts_with(b"--") {
+                return Err(format!("unknown option {}", arg.to_string_lossy()).into());
+            }
+        }
+        Ok(self.0.into_iter().map(PathBuf::from).collect())
+    }
+
+    fn none(self) -> Result<()> {
+        match self.paths()?.first() {
+            Some(extra) => Err(format!("unexpected argument {}", extra.display()).into()),
+            None => Ok(()),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -42,54 +94,61 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args() -> Result<Args> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_none_or(|command| command != "scan") {
+fn run() -> Result<ExitCode> {
+    let mut args = Args(std::env::args_os().skip(1).collect());
+    let database = args.values("--db")?.pop();
+    let command = args.word().ok_or(USAGE)?;
+    if !["scan", "clean", "quarantine", "protect", "unprotect"].contains(&command.as_str()) {
         return Err(USAGE.into());
     }
-    let mut parsed = Args {
-        options: Options {
-            folders: Vec::new(),
-            rehash: false,
-            fast: false,
-        },
-        json: false,
-        database: None,
-    };
-    while let Some(arg) = args.next() {
-        if arg == "--json" {
-            parsed.json = true;
-        } else if arg == "--rehash" {
-            parsed.options.rehash = true;
-        } else if arg == "--fast" {
-            parsed.options.fast = true;
-        } else if arg == "--db" {
-            parsed.database = Some(args.next().ok_or(USAGE)?.into());
-        } else if arg.as_encoded_bytes().starts_with(b"--") {
-            return Err(USAGE.into());
-        } else {
-            parsed.options.folders.push(arg.into());
-        }
+
+    let mut database = open_database(database)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let on_ctrl_c = Arc::clone(&cancel);
+    ctrlc::set_handler(move || on_ctrl_c.store(true, Ordering::Relaxed))?;
+    match command.as_str() {
+        "scan" => run_scan(&mut database, args, &cancel),
+        "clean" => clean::clean(&mut database, args, &cancel),
+        "quarantine" => clean::quarantine(&mut database, args, &cancel),
+        "protect" => protect(&mut database, args),
+        _ => unprotect(&mut database, args),
     }
-    if parsed.options.folders.is_empty() {
-        return Err(USAGE.into());
-    }
-    Ok(parsed)
 }
 
-fn run() -> Result<ExitCode> {
-    let args = parse_args()?;
-    let path = match args.database {
+/// Opens the database and settles moves that were interrupted earlier.
+fn open_database(path: Option<PathBuf>) -> Result<Database> {
+    let path = match path {
         Some(path) => path,
         None => dupfinder_platform::data_dir()
             .ok_or("no data folder found, so choose a database with --db")?
             .join("library.db"),
     };
     let mut database = Database::open(&path)?;
+    for unknown in cleanup::recover(&mut database)? {
+        let path = display_path(&unknown.path);
+        eprintln!("warning: {path}: {}", unknown.reason);
+    }
+    Ok(database)
+}
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let on_ctrl_c = Arc::clone(&cancel);
-    ctrlc::set_handler(move || on_ctrl_c.store(true, Ordering::Relaxed))?;
+/// Not `println!`, which panics when the output is closed early, as `| head` does.
+pub fn print(text: &str) -> Result<()> {
+    match writeln!(std::io::stdout(), "{}", text.trim_end()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn run_scan(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Result<ExitCode> {
+    let json = args.flag("--json");
+    let options = Options {
+        rehash: args.flag("--rehash"),
+        fast: args.flag("--fast"),
+        folders: args.paths()?,
+    };
+    if options.folders.is_empty() {
+        return Err("scan needs at least one folder".into());
+    }
 
     let show_progress = std::io::stderr().is_terminal();
     let last_shown = Mutex::new(Instant::now());
@@ -100,184 +159,66 @@ fn run() -> Result<ExitCode> {
         };
         if show_progress && last.elapsed() > Duration::from_millis(100) {
             *last = Instant::now();
-            match progress {
-                Progress::Finding { files } => eprint!("\rFound {files} files"),
-                Progress::Hashing { done, total } => eprint!("\rChecked {done} of {total} files"),
+            let text = match progress {
+                Progress::Finding { files } => format!("Found {files} files"),
+                Progress::Hashing { done, total } => format!("Checked {done} of {total} files"),
                 Progress::Fingerprinting { done, total } => {
-                    eprint!("\rListened to {done} of {total} songs");
+                    format!("Listened to {done} of {total} songs")
                 }
-                Progress::Comparing { done, total } => {
-                    eprint!("\rCompared {done} of {total} songs    ");
-                }
-            }
+                Progress::Comparing { done, total } => format!("Compared {done} of {total} songs"),
+            };
+            eprint!("\r{text:50}");
         }
     };
-    let outcome = scan(&mut database, &args.options, &cancel, &progress);
+    let outcome = scan(database, &options, cancel, &progress);
     if show_progress {
         eprint!("\r{:50}\r", "");
     }
-
     match outcome? {
         Outcome::Cancelled => {
             eprintln!("Cancelled. Files checked so far will not be read again.");
             Ok(ExitCode::from(130))
         }
         Outcome::Completed(report) => {
-            let text = if args.json {
-                format!("{:#}\n", to_json(&report))
+            if json {
+                print(&format!("{:#}", output::to_json(&report)))?;
             } else {
-                to_text(&report)
-            };
-            // Not println!, which panics when the output is closed early, as `| head` does.
-            match std::io::stdout().write_all(text.as_bytes()) {
-                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
-                _ => Ok(ExitCode::SUCCESS),
+                print(&output::to_text(&report))?;
             }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
 
-fn to_text(report: &Report) -> String {
-    let mut out = String::new();
-    let mut line = |text: String| {
-        out.push_str(&text);
-        out.push('\n');
-    };
-    if !report.groups.is_empty() {
-        line("In brackets: same number = same audio, same letter too = same contents.\n".into());
+fn protect(database: &mut Database, args: Args) -> Result<ExitCode> {
+    let folders = args.paths()?;
+    for folder in &folders {
+        let path = database.protect(folder)?;
+        print(&format!("Protected {}", display_path(&path)))?;
     }
-    for (number, group) in report.groups.iter().enumerate() {
-        let level = group.level();
-        let name = match level {
-            Level::Identical => "Identical",
-            Level::SameAudio => "Same audio",
-            Level::Likely => "Likely",
-            Level::Possible => "Possible",
-        };
-        line(format!("Group {}: {name} ({})", number + 1, level.reason()));
-        for (audio_number, audio) in group.audio.iter().enumerate() {
-            for (set_number, set) in audio.sets.iter().enumerate() {
-                let label = format!("{}{}", audio_number + 1, letter(set_number));
-                for file in &set.files {
-                    line(format!("  [{label}] {}", describe(file)));
-                    for name in &file.other_names {
-                        line(format!("      also named {}", display_path(name)));
-                    }
-                }
+    if folders.is_empty() {
+        let folders = database.protected_folders()?;
+        let lines: Vec<_> = folders.iter().map(|path| display_path(path)).collect();
+        print(
+            if lines.is_empty() {
+                "No protected folders".into()
+            } else {
+                lines.join("\n")
             }
-        }
-        line(String::new());
+            .as_str(),
+        )?;
     }
-    if !report.possible.is_empty() {
-        line("Possible matches. Listen before deciding, they may be different versions:".into());
-        for found in &report.possible {
-            line(format!("  {}", display_path(&found.a)));
-            line(format!("  {}", display_path(&found.b)));
-            line(format!("      {}", found.reason));
-        }
-        line(String::new());
-    }
-    if !report.hard_links.is_empty() {
-        line("Same file under several names (hard links, not duplicates):".into());
-        for file in &report.hard_links {
-            line(format!("  {}", describe(file)));
-            for name in &file.other_names {
-                line(format!("      also named {}", display_path(name)));
-            }
-        }
-        line(String::new());
-    }
-    if !report.problems.is_empty() {
-        line("Problems:".into());
-        for problem in &report.problems {
-            let path = display_path(&problem.path);
-            line(format!("  {path}: {}", problem.detail));
-        }
-        line(String::new());
-    }
-    line(format!(
-        "{} files found, {} of them new or changed",
-        report.files, report.files_read,
-    ));
-    line(format!(
-        "{} groups with {} extra files, {} possible matches, {} problems",
-        report.groups.len(),
-        report
-            .groups
-            .iter()
-            .map(|group| group.files().count() - 1)
-            .sum::<usize>(),
-        report.possible.len(),
-        report.problems.len()
-    ));
-    out
+    Ok(ExitCode::SUCCESS)
 }
 
-/// A, B, ... Z, then numbers.
-fn letter(index: usize) -> String {
-    match u8::try_from(index) {
-        Ok(n) if n < 26 => char::from(b'A' + n).to_string(),
-        _ => format!("-{}", index + 1),
+fn unprotect(database: &mut Database, args: Args) -> Result<ExitCode> {
+    let folders = args.paths()?;
+    let [folder] = folders.as_slice() else {
+        return Err("unprotect needs one folder".into());
+    };
+    if !database.unprotect(folder)? {
+        return Err(format!("{} is not protected", display_path(Path::new(folder))).into());
     }
-}
-
-fn describe(file: &PhysicalFile) -> String {
-    let megabytes = file.size as f64 / 1_000_000.0;
-    format!("{} ({megabytes:.1} MB)", display_path(&file.path))
-}
-
-fn list<T>(items: &[T], convert: impl Fn(&T) -> Value) -> Value {
-    items.iter().map(convert).collect()
-}
-
-fn to_json(report: &Report) -> Value {
-    let hex = |hash: &[u8]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let file = |file: &PhysicalFile| {
-        json!({
-            "path": display_path(&file.path),
-            "size": file.size,
-            "other_names": list(&file.other_names, |path| display_path(path).into()),
-        })
-    };
-    let sound_match = |found: &SoundMatch| {
-        json!({
-            "a": display_path(&found.a),
-            "b": display_path(&found.b),
-            "level": found.level.as_str(),
-            "coverage": found.coverage,
-            "error": found.error,
-            "reason": found.reason,
-        })
-    };
-    let audio = |audio: &AudioSet| {
-        let sets = list(
-            &audio.sets,
-            |set| json!({ "file_hash": hex(&set.file_hash), "files": list(&set.files, file) }),
-        );
-        json!({ "audio_hash": hex(&audio.audio_hash), "identical_sets": sets })
-    };
-    let group = |group: &Group| {
-        json!({
-            "level": group.level().as_str(),
-            "reason": group.level().reason(),
-            "audio": list(&group.audio, audio),
-            "matches": list(&group.matches, sound_match),
-        })
-    };
-    let problem = |problem: &Problem| {
-        json!({
-            "path": display_path(&problem.path),
-            "kind": problem.kind.as_str(),
-            "detail": problem.detail,
-        })
-    };
-    json!({
-        "files": report.files,
-        "files_read": report.files_read,
-        "songs_decoded": report.songs_decoded,
-        "groups": list(&report.groups, group),
-        "possible": list(&report.possible, sound_match),
-        "hard_links": list(&report.hard_links, file),
-        "problems": list(&report.problems, problem),
-    })
+    print(&format!("No longer protected: {}", display_path(folder)))?;
+    Ok(ExitCode::SUCCESS)
 }

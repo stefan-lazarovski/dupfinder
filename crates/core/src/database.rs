@@ -11,7 +11,7 @@ use crate::group::Hash;
 use crate::{Error, Problem, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -80,6 +80,82 @@ CREATE TABLE matches (
 );
 ";
 
+const UPGRADE_TO_3: &str = "
+CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE protected_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
+
+-- The undo log. Entries are never removed.
+CREATE TABLE moves (
+    id          INTEGER PRIMARY KEY,
+    batch       INTEGER NOT NULL,
+    original    BLOB NOT NULL,
+    quarantined BLOB NOT NULL,
+    kept        BLOB NOT NULL, -- the copy that stayed
+    size        INTEGER NOT NULL,
+    file_hash   BLOB NOT NULL,
+    state       TEXT NOT NULL
+);
+";
+
+/// Where a file in the undo log is. The states ending in -ing are written just before the change,
+/// so finding one later means that the app was interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveState {
+    Quarantining,
+    Quarantined,
+    Restoring,
+    /// Back in its place, or never moved.
+    InPlace,
+    Deleting,
+    Deleted,
+}
+
+impl MoveState {
+    const ALL: [Self; 6] = [
+        Self::Quarantining,
+        Self::Quarantined,
+        Self::Restoring,
+        Self::InPlace,
+        Self::Deleting,
+        Self::Deleted,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Quarantining => "quarantining",
+            Self::Quarantined => "quarantined",
+            Self::Restoring => "restoring",
+            Self::InPlace => "in_place",
+            Self::Deleting => "deleting",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+/// An entry in the undo log.
+#[derive(Clone, Debug)]
+pub struct LoggedMove {
+    pub id: i64,
+    pub batch: i64,
+    pub original: PathBuf,
+    pub quarantined: PathBuf,
+    pub kept: PathBuf,
+    pub size: u64,
+    pub file_hash: Hash,
+    pub state: MoveState,
+}
+
+/// A file in a group from the last scan.
+#[derive(Clone, Debug)]
+pub struct GroupedFile {
+    pub path: PathBuf,
+    pub group: i64,
+    pub audio_hash: Hash,
+    pub file_hash: Hash,
+    /// Has other names (hard links), or is one.
+    pub linked: bool,
+}
+
 /// If size and modified time still match, the stored hashes do too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -109,6 +185,8 @@ impl Database {
         }
         let mut connection = Connection::open(path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
+        // The undo log must be on disk before a file is moved.
+        connection.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > VERSION {
             return Err(Error::NewerDatabase);
@@ -118,7 +196,10 @@ impl Database {
             if version < 1 {
                 transaction.execute_batch(SCHEMA)?;
             }
-            transaction.execute_batch(UPGRADE_TO_2)?;
+            if version < 2 {
+                transaction.execute_batch(UPGRADE_TO_2)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_3)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -230,8 +311,14 @@ impl Database {
     /// Replaces the result of the previous scan.
     pub(crate) fn save_report(&mut self, report: &Report) -> Result<(), Error> {
         let transaction = self.0.transaction()?;
-        transaction
-            .execute_batch("DELETE FROM matches; DELETE FROM groups; DELETE FROM problems;")?;
+        transaction.execute_batch(
+            "DELETE FROM matches; DELETE FROM groups; DELETE FROM problems;
+                DELETE FROM scanned_folders;",
+        )?;
+        for folder in &report.folders {
+            let path = path_to_bytes(folder);
+            transaction.execute("INSERT INTO scanned_folders VALUES (?1)", [path])?;
+        }
         for group in &report.groups {
             let level = group.level();
             transaction.execute(
@@ -270,6 +357,120 @@ impl Database {
             )?;
         }
         Ok(transaction.commit()?)
+    }
+}
+
+impl Database {
+    /// All files in groups, ordered by group and path.
+    pub(crate) fn grouped_files(&self) -> Result<Vec<GroupedFile>, Error> {
+        let mut query = self.0.prepare(
+            "SELECT path, group_id, audio_hash, file_hash,
+                hard_link_of IS NOT NULL
+                OR path IN (SELECT hard_link_of FROM group_files WHERE hard_link_of IS NOT NULL)
+             FROM group_files ORDER BY group_id, path",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(GroupedFile {
+                path: path_from_bytes(&row.get::<_, Vec<u8>>(0)?),
+                group: row.get(1)?,
+                audio_hash: row.get(2)?,
+                file_hash: row.get(3)?,
+                linked: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn scanned_folders(&self) -> Result<Vec<PathBuf>, Error> {
+        self.paths("SELECT path FROM scanned_folders ORDER BY path")
+    }
+
+    /// Files in these folders are never moved or changed.
+    pub fn protected_folders(&self) -> Result<Vec<PathBuf>, Error> {
+        self.paths("SELECT path FROM protected_folders ORDER BY path")
+    }
+
+    fn paths(&self, query: &str) -> Result<Vec<PathBuf>, Error> {
+        let mut query = self.0.prepare(query)?;
+        let rows = query.query_map([], |row| Ok(path_from_bytes(&row.get::<_, Vec<u8>>(0)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns the folder's full path, as it is stored.
+    pub fn protect(&mut self, folder: &Path) -> Result<PathBuf, Error> {
+        let failed = |e| Error::Folder(folder.into(), e);
+        let path = std::fs::canonicalize(folder).map_err(failed)?;
+        if !path.is_dir() {
+            return Err(failed(std::io::ErrorKind::NotADirectory.into()));
+        }
+        let insert = "INSERT OR IGNORE INTO protected_folders VALUES (?1)";
+        self.0.execute(insert, [path_to_bytes(&path)])?;
+        Ok(path)
+    }
+
+    /// Returns false if the folder was not protected.
+    pub fn unprotect(&mut self, folder: &Path) -> Result<bool, Error> {
+        let path = crate::cleanup::resolve(folder);
+        let delete = "DELETE FROM protected_folders WHERE path = ?1";
+        Ok(self.0.execute(delete, [path_to_bytes(&path)])? > 0)
+    }
+
+    /// Returns the undo log entries in any of the given states, oldest first.
+    pub(crate) fn moves(&self, states: &[MoveState]) -> Result<Vec<LoggedMove>, Error> {
+        let mut query = self.0.prepare(
+            "SELECT id, batch, original, quarantined, kept, size, file_hash, state
+             FROM moves ORDER BY id",
+        )?;
+        let path = |bytes: Vec<u8>| path_from_bytes(&bytes);
+        let rows = query.query_map([], |row| {
+            let name: String = row.get(7)?;
+            let state = MoveState::ALL.into_iter().find(|s| s.as_str() == name);
+            let unknown = || rusqlite::Error::InvalidColumnName(name.clone());
+            Ok(LoggedMove {
+                id: row.get(0)?,
+                batch: row.get(1)?,
+                original: path(row.get(2)?),
+                quarantined: path(row.get(3)?),
+                kept: path(row.get(4)?),
+                size: row.get::<_, i64>(5)? as u64,
+                file_hash: row.get(6)?,
+                state: state.ok_or_else(unknown)?,
+            })
+        })?;
+        let mut moves = rows.collect::<Result<Vec<_>, _>>()?;
+        moves.retain(|entry| states.contains(&entry.state));
+        Ok(moves)
+    }
+
+    /// Adds an undo log entry and returns its id. It is on disk when this returns.
+    pub(crate) fn log_move(&mut self, entry: &LoggedMove) -> Result<i64, Error> {
+        self.0.execute(
+            "INSERT INTO moves (batch, original, quarantined, kept, size, file_hash, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.batch,
+                path_to_bytes(&entry.original),
+                path_to_bytes(&entry.quarantined),
+                path_to_bytes(&entry.kept),
+                entry.size as i64,
+                entry.file_hash,
+                entry.state.as_str(),
+            ],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    /// The change is on disk when this returns.
+    pub(crate) fn set_move_state(&mut self, id: i64, state: MoveState) -> Result<(), Error> {
+        let update = "UPDATE moves SET state = ?2 WHERE id = ?1";
+        self.0.execute(update, params![id, state.as_str()])?;
+        Ok(())
+    }
+
+    /// A number for a new batch: the time, unless that was used already.
+    pub(crate) fn next_batch(&self) -> Result<i64, Error> {
+        let query = "SELECT MAX(unixepoch(), 1 + COALESCE(MAX(batch), 0)) FROM moves";
+        Ok(self.0.query_row(query, [], |row| row.get(0))?)
     }
 }
 

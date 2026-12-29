@@ -42,6 +42,8 @@ pub enum Progress {
 
 #[derive(Debug)]
 pub struct Report {
+    /// The scanned folders, without any that lie inside another one.
+    pub folders: Vec<PathBuf>,
     /// MP3 files found, without the ones that are only online.
     pub files: usize,
     /// How many of them were read. The rest had stored hashes.
@@ -116,6 +118,7 @@ pub fn scan(
     let grouped = group::group(sets, &clues, &matches);
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let report = Report {
+        folders: found.roots,
         files: found.files.len(),
         files_read,
         songs_decoded,
@@ -407,8 +410,8 @@ fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
         return Ok(checked(entry.clone(), false));
     }
 
-    let mut file = File::open(path).map_err(unreadable)?;
-    let file_hash = hash_contents(&mut file).map_err(unreadable)?;
+    let file = File::open(path).map_err(unreadable)?;
+    let file_hash = hash_contents(&file).map_err(unreadable)?;
     // A decoder bug triggered by one odd file must not end the scan.
     let audio = match catch_unwind(AssertUnwindSafe(|| audio_hash(&file))) {
         Ok(Ok(hash)) => Ok(hash),
@@ -433,7 +436,7 @@ fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
     Ok(checked(entry, true))
 }
 
-fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
+pub(crate) fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
     let modified = metadata.modified()?;
     // Dates before 1970 are odd but harmless.
     let nanos = match modified.duration_since(UNIX_EPOCH) {
@@ -446,7 +449,7 @@ fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
     })
 }
 
-fn hash_contents(file: &mut File) -> io::Result<group::Hash> {
+pub(crate) fn hash_contents(mut file: &File) -> io::Result<group::Hash> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; 256 * 1024];
     file.rewind()?;

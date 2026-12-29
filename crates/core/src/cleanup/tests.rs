@@ -1,0 +1,462 @@
+use std::cell::Cell;
+use std::sync::atomic::AtomicU32;
+use std::time::{Duration, SystemTime};
+
+use xtask::synth::{Pcm, Rng};
+use xtask::testset::{self, Config};
+
+use super::*;
+use crate::{Options, Outcome};
+
+thread_local! {
+    static CRASH_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Called by the real code between the steps of a change.
+pub fn checkpoint(step: &str) {
+    if CRASH_AT.get() == Some(step) {
+        CRASH_AT.set(None);
+        panic!("simulated crash");
+    }
+}
+
+fn crash_at(step: &'static str, run: impl FnOnce()) {
+    CRASH_AT.set(Some(step));
+    assert!(catch(run).is_err(), "it should have crashed");
+}
+
+fn catch(run: impl FnOnce()) -> std::thread::Result<()> {
+    std::panic::catch_unwind(AssertUnwindSafe(run))
+}
+
+use std::panic::AssertUnwindSafe;
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("dupfinder-clean-{}-{id}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("music")).unwrap();
+        Self {
+            root: fs::canonicalize(root).unwrap(),
+        }
+    }
+
+    fn music(&self) -> PathBuf {
+        self.root.join("music")
+    }
+
+    /// Later files are newer.
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        static AGE: AtomicU32 = AtomicU32::new(0);
+        let path = name
+            .split('/')
+            .fold(self.music(), |dir, part| dir.join(part));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let seconds = 1_000_000_000 + u64::from(AGE.fetch_add(1, Ordering::Relaxed));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        path
+    }
+
+    fn database(&self) -> Database {
+        Database::open(&self.root.join("library.db")).unwrap()
+    }
+
+    fn scan(&self) -> crate::Report {
+        let options = Options {
+            folders: vec![self.music()],
+            rehash: false,
+            fast: false,
+        };
+        let never = AtomicBool::new(false);
+        match crate::scan(&mut self.database(), &options, &never, &|_| {}).unwrap() {
+            Outcome::Completed(report) => report,
+            Outcome::Cancelled => panic!("cancelled"),
+        }
+    }
+
+    fn plan(&self, remove: &[&PathBuf]) -> Plan {
+        let remove: Vec<_> = remove.iter().map(|path| path.to_path_buf()).collect();
+        plan(&self.database(), &remove).unwrap()
+    }
+
+    fn apply(&self, plan: &Plan) -> Changes {
+        apply(
+            &mut self.database(),
+            plan,
+            &AtomicBool::new(false),
+            &|_, _| {},
+        )
+        .unwrap()
+    }
+
+    fn restore_all(&self) -> Changes {
+        restore(&mut self.database(), None, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn delete_all(&self) -> Changes {
+        let mut database = self.database();
+        let entries = quarantined(&database).unwrap();
+        delete(&mut database, &entries, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn in_quarantine(&self) -> usize {
+        quarantined(&self.database()).unwrap().len()
+    }
+
+    fn files(&self) -> BTreeMap<PathBuf, (SystemTime, Hash)> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![self.music()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let time = fs::metadata(&path).unwrap().modified().unwrap();
+                    let hash = blake3::hash(&fs::read(&path).unwrap()).into();
+                    files.insert(path, (time, hash));
+                }
+            }
+        }
+        files
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn mp3(seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed, 0);
+    let left: Vec<f32> = (0..4 * 44_100)
+        .map(|_| rng.between(-0.5, 0.5) as f32)
+        .collect();
+    let pcm = Pcm {
+        rate: 44_100,
+        right: left.clone(),
+        left,
+    };
+    let encoding = xtask::mp3::Encoding::cbr(xtask::mp3::Bitrate::Kbps128);
+    xtask::mp3::encode(&pcm, encoding).unwrap()
+}
+
+/// Two copies of one song, scanned. The first is the one to keep.
+fn two_copies() -> (Fixture, PathBuf, PathBuf) {
+    let fixture = Fixture::new();
+    let keep = fixture.write("a.mp3", &mp3(1));
+    let extra = fixture.write("sub/b.mp3", &mp3(1));
+    fixture.scan();
+    (fixture, keep, extra)
+}
+
+fn reasons(skipped: &[Skipped]) -> Vec<&str> {
+    skipped
+        .iter()
+        .map(|skipped| skipped.reason.as_str())
+        .collect()
+}
+
+#[test]
+fn cleans_and_restores_the_test_set() {
+    let fixture = Fixture::new();
+    let config = Config {
+        seed: 1,
+        songs: 2,
+        detailed: 2,
+        target_secs: 45.0,
+    };
+    let manifest = testset::generate(&fixture.music(), config).unwrap();
+    let report = fixture.scan();
+    let before = fixture.files();
+
+    let plan = fixture.plan(&[]);
+    assert_eq!(fixture.files(), before, "planning changed something");
+    let changes = fixture.apply(&plan);
+    assert!(changes.skipped.is_empty(), "{:?}", changes.skipped);
+    // Six extra copies with the same audio for each of the two songs.
+    assert_eq!((plan.moves.len(), changes.done.len()), (12, 12));
+    assert_eq!(plan.suggestions.len(), 2);
+
+    let moved: HashSet<&PathBuf> = changes.done.iter().collect();
+    for path in &moved {
+        assert!(!path.exists());
+        let inside = path.strip_prefix(fixture.music()).unwrap();
+        let name = inside.components().map(|c| c.as_os_str().to_str().unwrap());
+        let name = name.collect::<Vec<_>>().join("/");
+        let file = manifest
+            .files
+            .iter()
+            .find(|file| file.path == name)
+            .unwrap();
+        let exact = [
+            "reference",
+            "copy",
+            "retagged",
+            "untagged",
+            "id3v1",
+            "ape",
+            "artwork",
+        ];
+        assert!(exact.contains(&file.variant.as_str()), "{name} was moved");
+    }
+    for group in &report.groups {
+        for audio in &group.audio {
+            assert!(audio.files().any(|file| file.path.exists()));
+        }
+    }
+    // Nothing is left to do, and scans do not look into the quarantine.
+    assert!(fixture.plan(&[]).moves.is_empty());
+    assert_eq!(fixture.scan().files, report.files - 12);
+
+    let restored = fixture.restore_all();
+    assert!(restored.skipped.is_empty(), "{:?}", restored.skipped);
+    assert_eq!(fixture.files(), before);
+    assert!(!fixture.music().join(QUARANTINE).exists());
+}
+
+#[test]
+fn likely_files_only_move_when_named() {
+    let fixture = Fixture::new();
+    let song = xtask::synth::Song::new(Rng::new(5, 0), 40.0).render();
+    let encode = |bitrate| {
+        let encoding = xtask::mp3::Encoding::cbr(bitrate);
+        xtask::mp3::encode(&song, encoding).unwrap()
+    };
+    let low = fixture.write("low.mp3", &encode(xtask::mp3::Bitrate::Kbps128));
+    let high = fixture.write("high.mp3", &encode(xtask::mp3::Bitrate::Kbps320));
+    let report = fixture.scan();
+    assert_eq!(report.groups[0].level(), Level::Likely);
+
+    let plan = fixture.plan(&[]);
+    assert!(plan.moves.is_empty());
+    assert_eq!(plan.suggestions[0].keep, high);
+    assert_eq!(
+        plan.suggestions[0].others,
+        [(low.clone(), "it has a higher bitrate")]
+    );
+
+    // Never both.
+    let plan = fixture.plan(&[&low, &high]);
+    assert!(plan.moves.is_empty());
+    assert_eq!(reasons(&plan.skipped), ["no other copy would be left"; 2]);
+
+    let plan = fixture.plan(&[&high]);
+    assert_eq!(plan.moves[0].reason, "you chose to remove the other one");
+    assert_eq!(fixture.apply(&plan).done, [high]);
+    assert!(low.exists());
+}
+
+#[test]
+fn files_changed_after_the_scan_are_skipped() {
+    type Change = fn(&Path, &Path);
+    let cases: [(Change, &str); 5] = [
+        (|_, extra| fs::write(extra, mp3(2)).unwrap(), "it changed"),
+        (
+            |keep, _| fs::write(keep, mp3(2)).unwrap(),
+            "the copy to keep changed",
+        ),
+        (
+            |keep, _| fs::remove_file(keep).unwrap(),
+            "the copy to keep cannot be opened",
+        ),
+        (|_, extra| fs::remove_file(extra).unwrap(), ""),
+        (
+            |keep, extra| {
+                fs::remove_file(extra).unwrap();
+                fs::hard_link(keep, extra).unwrap();
+            },
+            "it has several names",
+        ),
+    ];
+    for (change, expected) in cases {
+        let (fixture, keep, extra) = two_copies();
+        let plan = fixture.plan(&[]);
+        assert_eq!((&plan.moves[0].path, &plan.moves[0].keep), (&extra, &keep));
+        // After the plan was made, so only the last check can notice.
+        change(&keep, &extra);
+        let before = fixture.files();
+        let changes = fixture.apply(&plan);
+        assert!(changes.done.is_empty());
+        assert!(
+            changes.skipped[0].reason.starts_with(expected),
+            "{changes:?}"
+        );
+        assert_eq!(fixture.files(), before);
+        // A new plan also leaves changed files alone.
+        assert!(fixture.plan(&[]).moves.is_empty());
+    }
+}
+
+#[test]
+fn protected_folders_are_never_touched() {
+    let (fixture, keep, extra) = two_copies();
+    // Protecting it after planning must be enough.
+    let old_plan = fixture.plan(&[]);
+    let folder = extra.parent().unwrap();
+    fixture.database().protect(folder).unwrap();
+    assert!(fixture.apply(&old_plan).done.is_empty());
+
+    let named = fixture.plan(&[&extra]);
+    assert!(named.moves.is_empty());
+    assert_eq!(reasons(&named.skipped), ["it is in a protected folder"]);
+    // The protected copy is now the one to keep.
+    let plan = fixture.plan(&[]);
+    assert_eq!((&plan.moves[0].path, &plan.moves[0].keep), (&keep, &extra));
+
+    assert!(fixture.database().unprotect(folder).unwrap());
+    assert_eq!(fixture.plan(&[]).moves[0].path, extra);
+}
+
+#[test]
+fn a_crash_at_any_step_loses_nothing() {
+    for step in ["logged", "changed"] {
+        // While moving to quarantine.
+        let (fixture, _, extra) = two_copies();
+        let before = fixture.files();
+        let plan = fixture.plan(&[]);
+        crash_at(step, || drop(fixture.apply(&plan)));
+        assert_eq!(fixture.files().len(), 2);
+        assert!(recover(&mut fixture.database()).unwrap().is_empty());
+        assert_eq!(fixture.in_quarantine(), usize::from(step == "changed"));
+        fixture.restore_all();
+        assert_eq!(fixture.files(), before);
+
+        // While restoring.
+        fixture.apply(&fixture.plan(&[]));
+        crash_at(step, || drop(fixture.restore_all()));
+        assert!(recover(&mut fixture.database()).unwrap().is_empty());
+        assert_eq!(fixture.in_quarantine(), usize::from(step == "logged"));
+        fixture.restore_all();
+        assert_eq!(fixture.files(), before);
+
+        // While deleting.
+        fixture.apply(&fixture.plan(&[]));
+        crash_at(step, || drop(fixture.delete_all()));
+        assert!(recover(&mut fixture.database()).unwrap().is_empty());
+        assert_eq!(fixture.in_quarantine(), usize::from(step == "logged"));
+        fixture.delete_all();
+        assert!(!extra.exists());
+        assert_eq!(fixture.files().len(), 1);
+    }
+}
+
+#[test]
+fn a_missing_drive_does_not_settle_anything() {
+    let (fixture, _, extra) = two_copies();
+    let plan = fixture.plan(&[]);
+    crash_at("changed", || drop(fixture.apply(&plan)));
+    let away = fixture.root.join("unplugged");
+    fs::rename(fixture.music(), &away).unwrap();
+    let unknown = recover(&mut fixture.database()).unwrap();
+    assert_eq!(unknown[0].path, extra);
+    fs::rename(&away, fixture.music()).unwrap();
+    assert!(recover(&mut fixture.database()).unwrap().is_empty());
+    assert_eq!(fixture.restore_all().done, [extra]);
+}
+
+#[test]
+fn nothing_is_ever_overwritten() {
+    let (fixture, keep, extra) = two_copies();
+    let target = fixture.root.join("target.mp3");
+    fs::write(&target, "mine").unwrap();
+    assert!(move_new(&keep, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"mine");
+    assert!(keep.exists());
+
+    fixture.apply(&fixture.plan(&[]));
+    fs::write(&extra, "a new file in the old place").unwrap();
+    let changes = fixture.restore_all();
+    assert_eq!(
+        reasons(&changes.skipped),
+        ["there already is a file in that place"]
+    );
+    assert_eq!(fs::read(&extra).unwrap(), b"a new file in the old place");
+    assert_eq!(fixture.in_quarantine(), 1);
+}
+
+#[test]
+fn restores_single_files_by_name() {
+    let (fixture, _, extra) = two_copies();
+    fixture.apply(&fixture.plan(&[]));
+    let mut database = fixture.database();
+    let never = AtomicBool::new(false);
+    let other = fixture.music().join("other.mp3");
+    let changes = restore(&mut database, Some(&[other, extra.clone()]), &never).unwrap();
+    assert_eq!(changes.done, [extra]);
+    assert_eq!(reasons(&changes.skipped), ["it is not in quarantine"]);
+}
+
+#[test]
+fn deleting_checks_every_file() {
+    // The kept copy is gone, so this is the last one.
+    let (fixture, keep, _) = two_copies();
+    fixture.apply(&fixture.plan(&[]));
+    fs::remove_file(&keep).unwrap();
+    let changes = fixture.delete_all();
+    assert!(changes.done.is_empty());
+    assert!(
+        changes.skipped[0]
+            .reason
+            .starts_with("this may be the last copy")
+    );
+
+    // The file in quarantine is not the one that was put there.
+    let (fixture, _, _) = two_copies();
+    fixture.apply(&fixture.plan(&[]));
+    let entry = quarantined(&fixture.database()).unwrap().remove(0);
+    fs::write(&entry.quarantined, "changed").unwrap();
+    let extra = entry.quarantined.with_file_name("not in the log.mp3");
+    fs::write(&extra, "x").unwrap();
+    let changes = fixture.delete_all();
+    assert_eq!(
+        reasons(&changes.skipped),
+        ["it changed while it was in quarantine"]
+    );
+
+    // Files that are not in the log stay, and so does their folder.
+    fs::write(&entry.quarantined, mp3(1)).unwrap();
+    assert_eq!(fixture.delete_all().done.len(), 1);
+    assert!(extra.exists());
+    assert_eq!(fixture.in_quarantine(), 0);
+}
+
+#[test]
+fn kept_copies_can_be_replaced_later() {
+    let fixture = Fixture::new();
+    let a = fixture.write("a.mp3", &mp3(1));
+    let b = fixture.write("b.mp3", &mp3(1));
+    let c = fixture.write("c.mp3", &mp3(1));
+    fixture.scan();
+    // c is moved in favour of a, then a in favour of b.
+    let only_c = fixture.plan(&[&c]);
+    assert_eq!(only_c.moves[0].keep, a);
+    fixture.apply(&only_c);
+    fixture.apply(&fixture.plan(&[&a]));
+    assert_eq!(fixture.delete_all().done.len(), 2);
+    assert!(b.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn files_cannot_change_between_check_and_move() {
+    let (_fixture, keep, extra) = two_copies();
+    let locked = open_locked(&keep).unwrap();
+    let movable = open_for_move(&extra).unwrap();
+    for path in [&keep, &extra] {
+        assert!(File::options().write(true).open(path).is_err());
+    }
+    assert!(fs::remove_file(&keep).is_err());
+    move_new(&extra, &extra.with_file_name("moved.mp3")).unwrap();
+    drop((locked, movable));
+}

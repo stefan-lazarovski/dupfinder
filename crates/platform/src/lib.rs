@@ -26,17 +26,21 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(base.join("dupfinder"))
 }
 
-pub use imp::{file_id, is_online_only, path_from_bytes, path_to_bytes};
+pub use imp::{
+    file_id, is_online_only, link_count, move_new, open_for_move, open_locked, path_from_bytes,
+    path_to_bytes,
+};
 
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, GetFileInformationByHandle,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
     use super::*;
@@ -49,7 +53,7 @@ mod imp {
         metadata.file_attributes() & ONLINE != 0
     }
 
-    pub fn file_id(file: &File) -> io::Result<FileId> {
+    fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle is open for as long as `file` is borrowed, and `info` is a
         // valid place for the result.
@@ -57,6 +61,44 @@ mod imp {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(info)
+    }
+
+    /// How many names (hard links) the file has.
+    pub fn link_count(file: &File) -> io::Result<u64> {
+        Ok(information(file)?.nNumberOfLinks.into())
+    }
+
+    /// Opens a file for reading. While it is open, no program can change it, but it can be moved.
+    pub fn open_for_move(path: &Path) -> io::Result<File> {
+        let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+        File::options().read(true).share_mode(share).open(path)
+    }
+
+    /// Opens a file for reading. While it is open, no program can change, move or delete it.
+    pub fn open_locked(path: &Path) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+
+    /// Moves a file within one drive. Fails if the target exists. The standard library's rename
+    /// would replace it.
+    pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+        let wide =
+            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: both strings end with a zero and outlive the call.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn file_id(file: &File) -> io::Result<FileId> {
+        let info = information(file)?;
         Ok(FileId {
             volume: info.dwVolumeSerialNumber.into(),
             index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
@@ -92,6 +134,28 @@ mod imp {
     /// There is no common way to mark such files outside Windows.
     pub fn is_online_only(_metadata: &Metadata) -> bool {
         false
+    }
+
+    /// How many names (hard links) the file has.
+    pub fn link_count(file: &File) -> io::Result<u64> {
+        Ok(file.metadata()?.nlink())
+    }
+
+    /// Opens a file for reading. Linux cannot keep other programs from changing it.
+    pub fn open_for_move(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    /// Opens a file for reading. Linux cannot keep other programs from changing it.
+    pub fn open_locked(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    /// Moves a file within one drive. Fails if the target exists, which a rename would replace.
+    /// If interrupted, the file can end up with both names.
+    pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
     }
 
     pub fn file_id(file: &File) -> io::Result<FileId> {

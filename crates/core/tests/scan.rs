@@ -501,7 +501,8 @@ fn an_old_database_keeps_its_hashes() {
     let path = dir.0.join("data/library.db");
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
+        "DROP TABLE moves; DROP TABLE scanned_folders; DROP TABLE protected_folders;
+         DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
          ALTER TABLE groups ADD COLUMN audio_hash BLOB; PRAGMA user_version = 1;",
     )
     .unwrap();

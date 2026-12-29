@@ -8,8 +8,13 @@ use dupfinder_platform::is_online_only;
 
 use crate::{Error, Problem, ProblemKind, Progress};
 
+/// Quarantined files are kept in a folder with this name, inside the scanned folder.
+pub const QUARANTINE: &str = ".dupfinder-quarantine";
+
 #[derive(Default)]
 pub struct Found {
+    /// The scanned folders, without any that lie inside another one.
+    pub roots: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub problems: Vec<Problem>,
 }
@@ -22,6 +27,11 @@ fn resolve_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
         // Also gives one spelling per folder, and lifts the 260-character limit on Windows.
         let path = fs::canonicalize(root).map_err(failed)?;
         fs::read_dir(&path).map_err(failed)?;
+        if path.components().any(|part| part.as_os_str() == QUARANTINE) {
+            return Err(failed(std::io::Error::other(
+                "this is the quarantine folder",
+            )));
+        }
         resolved.push(path);
     }
     // Parents sort before their children.
@@ -41,8 +51,11 @@ pub fn discover(
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<Found, Error> {
-    let mut found = Found::default();
     let mut folders = resolve_roots(roots)?;
+    let mut found = Found {
+        roots: folders.clone(),
+        ..Found::default()
+    };
     while let Some(folder) = folders.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -69,8 +82,9 @@ fn read_folder(
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            // Deleted files are not part of anyone's collection.
-            if !entry.file_name().eq_ignore_ascii_case("$RECYCLE.BIN") {
+            // Deleted and quarantined files are not part of the collection.
+            let name = entry.file_name();
+            if !name.eq_ignore_ascii_case("$RECYCLE.BIN") && name != QUARANTINE {
                 folders.push(path);
             }
         } else if kind.is_file() && is_mp3(&path) {

@@ -1,17 +1,19 @@
 //! Finds duplicate MP3s. Nothing in here changes a scanned file.
 
+pub mod cleanup;
 mod clues;
 mod database;
 mod discover;
 mod group;
 pub mod matching;
+mod recommend;
 mod scan;
 
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-pub use database::Database;
+pub use database::{Database, LoggedMove};
 pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
 pub use scan::{Options, Outcome, Progress, Report, scan};
 
