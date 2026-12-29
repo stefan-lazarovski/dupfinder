@@ -6,6 +6,7 @@
   import GroupList from './GroupList.svelte'
   import Preview from './Preview.svelte'
   import Player from './Player.svelte'
+  import ProblemList from './ProblemList.svelte'
   import Quarantine from './Quarantine.svelte'
   import SkippedList from './SkippedList.svelte'
 
@@ -27,8 +28,9 @@
   let canCancel = $state(false)
   let busy = $derived(progress !== null)
   let confirming = $state.raw<Checked | null>(null)
-  /** Whether the user confirms moving empty files, not duplicates. */
-  let confirmingEmpty = $state(false)
+  let tickedBroken = $state.raw<ReadonlySet<number>>(new Set())
+  /** Whether the user confirms moving broken files, not duplicates. */
+  let confirmingBroken = $state(false)
   let message = $state.raw<{ title: string; text: string; skipped: Skipped[] } | null>(null)
   let filter = $state<Level | 'all' | 'problems'>('all')
   let search = $state('')
@@ -76,6 +78,7 @@
     folders = found
     results = null
     ticked = new Set()
+    tickedBroken = new Set()
   }
 
   async function scan() {
@@ -89,6 +92,7 @@
     if (!found) return
     results = found
     ticked = new Set(allFiles(found).flatMap((file) => (file.suggested ? [file.id] : [])))
+    tickedBroken = new Set(found.problems.flatMap(({ id, suggested }) => (suggested && id !== null ? [id] : [])))
     filter = 'all'
     search = ''
     list?.scrollToTop()
@@ -104,12 +108,14 @@
     results = found
     if (filter === 'problems' && found.problems.length === 0) filter = 'all'
     ticked = new Set([...ticked].filter((id) => left.has(id)))
+    const broken = new Set(found.problems.map((problem) => problem.id))
+    tickedBroken = new Set([...tickedBroken].filter((id) => broken.has(id)))
   }
 
-  async function confirm(action: () => Promise<Checked>, empty: boolean) {
+  async function confirm(action: () => Promise<Checked>, broken: boolean) {
     const checked = await run('Checking files', action)
     if (!checked) return
-    confirmingEmpty = empty
+    confirmingBroken = broken
     confirming = checked
   }
 
@@ -178,7 +184,6 @@
     for (const group of results?.groups ?? []) counts[group.level] += 1
     return counts
   })
-  let emptyFiles = $derived(results?.problems.filter((problem) => problem.empty).length ?? 0)
   let tickedBytes = $derived.by(() => {
     const sizes = new Map(results ? allFiles(results).map((file) => [file.id, file.size]) : [])
     return [...ticked].reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
@@ -284,22 +289,18 @@
           />
         </div>
         {#if filter === 'problems'}
-          <div class="page">
-            <div class="row">
-              <p class="grow muted">
-                These files could not be fully checked. Only empty files can be moved from here.
-              </p>
-              {#if emptyFiles > 0}
-                <button disabled={busy} onclick={() => confirm(api.checkEmpty, true)}>
-                  Move {count(emptyFiles, 'empty file')} to quarantine…
-                </button>
-              {/if}
-            </div>
-            <SkippedList
-              title="with problems"
-              skipped={results.problems.map(({ path, detail }) => ({ path, reason: detail }))}
-            />
-          </div>
+          <ProblemList
+            problems={results.problems}
+            ticked={tickedBroken}
+            disabled={busy}
+            ontick={(id, on) => {
+              const next = new Set(tickedBroken)
+              if (on) next.add(id)
+              else next.delete(id)
+              tickedBroken = next
+            }}
+            onmove={() => confirm(() => api.checkBroken([...tickedBroken]), true)}
+          />
         {:else if shown.length === 0}
           <div class="center">
             <h2>{results.groups.length === 0 ? 'No duplicates found' : 'Nothing matches'}</h2>
@@ -333,16 +334,18 @@
             onshow={show}
           />
         {/if}
-        <footer class="row">
-          <span class="grow">
-            {count(ticked.size, 'file')} ticked, {size(tickedBytes)}
-          </span>
-          <button
-            class="primary"
-            disabled={busy || ticked.size === 0}
-            onclick={() => confirm(() => api.check([...ticked]), false)}>Move to quarantine…</button
-          >
-        </footer>
+        {#if filter !== 'problems'}
+          <footer class="row">
+            <span class="grow">
+              {count(ticked.size, 'file')} ticked, {size(tickedBytes)}
+            </span>
+            <button
+              class="primary"
+              disabled={busy || ticked.size === 0}
+              onclick={() => confirm(() => api.check([...ticked]), false)}>Move to quarantine…</button
+            >
+          </footer>
+        {/if}
       {:else}
         <div class="center">
           <h2>Find duplicate {kind === 'pictures' ? 'pictures' : 'songs'}</h2>
@@ -433,14 +436,14 @@
     </div>
   </Dialog>
 {:else if confirming}
-  {const { files, likely, possible, bytes, skipped } = $derived(confirming)}
+  {const { files, likely, possible, parts, bytes, skipped } = $derived(confirming)}
   <Dialog
-    title={files === 0 ? 'Nothing to move' : `Move ${count(files, confirmingEmpty ? 'empty file' : 'file')} to quarantine?`}
+    title={files === 0 ? 'Nothing to move' : `Move ${count(files, confirmingBroken ? 'broken file' : 'file')} to quarantine?`}
     onclose={() => (confirming = null)}
   >
     {#if files > 0}
       <p>
-        {confirmingEmpty ? 'There is nothing in these files.' : `${size(bytes)} in total.`} You can restore them from the Quarantine tab until you delete them.
+        {size(bytes)} in total. You can restore them from the Quarantine tab until you delete them.
       </p>
     {/if}
     {#if likely > 0}
@@ -457,6 +460,11 @@
         {kind === 'pictures'
           ? 'only looked similar to the one you keep, and can be a different picture. Compare them first if you have not.'
           : 'only partly sounded like the one you keep, and can be a different version. Listen first if you have not.'}
+      </p>
+    {/if}
+    {#if parts > 0}
+      <p>
+        <b>{count(parts, 'file')}</b> still {parts === 1 ? 'has' : 'have'} part of a song. Listen first if you have not.
       </p>
     {/if}
     <SkippedList {skipped} />

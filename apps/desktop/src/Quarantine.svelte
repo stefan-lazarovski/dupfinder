@@ -19,6 +19,16 @@
   let typed = $state('')
   let bytes = $derived(files.reduce((sum, file) => sum + file.size, 0))
 
+  const DAMAGE = {
+    empty: 'Empty file',
+    no_sound: 'No sound in it',
+    part_of_song: 'Only part of a song',
+  }
+  function about({ kept, damage }: Quarantined) {
+    if (kept !== null) return `Kept: ${kept}`
+    return damage ? DAMAGE[damage] : 'No copy was kept'
+  }
+
   async function load() {
     const loaded = await run('Loading', api.quarantine)
     if (!loaded) return
@@ -90,7 +100,7 @@
           />
           <div class="grow">
             <div class="path">{file.path}</div>
-            <div class="path muted">{file.kept === null ? 'Empty file' : `Kept: ${file.kept}`}</div>
+            <div class="path muted">{about(file)}</div>
           </div>
           <span>{size(file.size)}</span>
         </li>

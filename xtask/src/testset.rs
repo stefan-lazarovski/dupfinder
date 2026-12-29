@@ -250,6 +250,18 @@ pub fn plan(config: &Config) -> Plan {
             "text",
             b"This is not music.\n".repeat(99),
         ),
+        (
+            "Broken/page.mp3",
+            "web-page",
+            b"<!DOCTYPE html>\r\n<p>File not found</p>\r\n".repeat(900),
+        ),
+        ("Broken/zeros.mp3", "zeros", vec![0; 200_000]),
+        // The tag claims to be larger than the file.
+        (
+            "Broken/tag.mp3",
+            "only-a-tag",
+            [&b"ID3\x03\0\0\0\x03\x07\x03"[..], &[b'x'; 22_000]].concat(),
+        ),
     ];
 
     let audio_files = songs.iter().flat_map(|song| {

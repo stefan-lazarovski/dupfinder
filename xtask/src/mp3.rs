@@ -83,6 +83,20 @@ pub fn encode(pcm: &Pcm, encoding: Encoding) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Makes the info frame say that the song has no frames, as some download sites do.
+pub fn claim_no_frames(mut song: Vec<u8>) -> Result<Vec<u8>> {
+    let start = song
+        .windows(4)
+        .position(|id| id == b"Xing" || id == b"Info");
+    let start = start.ok_or("there is no info frame")?;
+    // The name, the flags, and the number of frames. Without the parts of LAME.
+    let frame = song.get_mut(start + 4..start + 140);
+    let frame = frame.ok_or("the info frame is too short")?;
+    frame.fill(0);
+    frame[3] = 1;
+    Ok(song)
+}
+
 pub struct Decoded {
     pub pcm: Pcm,
     /// MP3 frames without tags or the info frame.

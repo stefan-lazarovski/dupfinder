@@ -266,11 +266,14 @@ fn check_test_set(config: Config) {
     let broken = |name: &str, kind| (full(&format!("Broken/{name}")), kind);
     let mut wanted = vec![
         broken("empty.mp3", ProblemKind::Empty),
+        broken("page.mp3", ProblemKind::Invalid),
         broken("random.mp3", ProblemKind::Invalid),
+        broken("tag.mp3", ProblemKind::Invalid),
         broken("text.flac", ProblemKind::Invalid),
         broken("track01_cut-off-flac.flac", ProblemKind::Invalid),
         broken("track01_cut-off-ogg.ogg", ProblemKind::Invalid),
         broken("track01_cut-off-wav.wav", ProblemKind::Invalid),
+        broken("zeros.mp3", ProblemKind::Invalid),
     ];
     if cfg!(windows) {
         wanted.push(broken("track01_cut-off-aac.m4a", ProblemKind::Undecodable));
@@ -808,6 +811,55 @@ fn rescanning_10_000_pictures_takes_under_10_seconds() {
     println!("rescan: {took:?}");
     assert_eq!((again.files_read, again.groups.len()), (0, 1_000));
     assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// Two encodings of one song. The info frame of one says that it has no frames.
+fn song_that_claims_no_frames(dir: &TempDir, mono: bool) -> [PathBuf; 2] {
+    let pcm = Song::new(Rng::new(5, 0), 45.0).render();
+    let encode = |bitrate, mono| {
+        let mut encoding = xtask::mp3::Encoding::cbr(bitrate);
+        encoding.mono = mono;
+        xtask::mp3::encode(&pcm, encoding).unwrap()
+    };
+    let good = encode(xtask::mp3::Bitrate::Kbps192, false);
+    let bad = encode(xtask::mp3::Bitrate::Kbps128, mono);
+    let bad = xtask::mp3::claim_no_frames(bad).unwrap();
+    [dir.write("good.mp3", &good), dir.write("zero.mp3", &bad)]
+}
+
+#[test]
+fn songs_that_claim_to_have_no_frames_are_matched() {
+    for mono in [false, true] {
+        let dir = TempDir::new();
+        let [good, bad] = song_that_claims_no_frames(&dir, mono);
+        let report = dir.scan();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(pairs(&report).get(&(good, bad)), Some(&Level::Likely));
+    }
+}
+
+#[test]
+fn wrong_results_of_version_7_are_corrected_once() {
+    let dir = TempDir::new();
+    let [good, bad] = song_that_claims_no_frames(&dir, false);
+    dir.scan();
+    let old = rusqlite::Connection::open(dir.0.join("data/library.db")).unwrap();
+    // As it was before: no fingerprint for one song, and no column for the damage.
+    let changed = old
+        .execute(
+            "UPDATE fingerprints SET items = NULL, invalid = 'too short or silent'
+             WHERE audio_hash = (SELECT audio_hash FROM files WHERE size = ?1)",
+            [fs::metadata(&bad).unwrap().len() as i64],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    old.execute_batch("ALTER TABLE moves DROP COLUMN damage; PRAGMA user_version = 7;")
+        .unwrap();
+    drop(old);
+    let report = dir.scan();
+    assert_eq!((report.files_read, report.songs_decoded), (0, 1));
+    assert_eq!(pairs(&report).get(&(good, bad)), Some(&Level::Likely));
+    assert_eq!(dir.scan().songs_decoded, 0);
 }
 
 #[test]

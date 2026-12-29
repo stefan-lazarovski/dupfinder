@@ -9,19 +9,23 @@ use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use dupfinder_audio::{Remains, remains};
 use dupfinder_platform::{
     file_id, is_online_only, link_count, move_new, open_for_move, open_locked,
 };
 use rayon::prelude::*;
 
+pub use crate::database::Damage;
 use crate::database::{GroupedFile, LoggedMove, MoveState};
 use crate::discover::QUARANTINE;
 use crate::group::Hash;
 use crate::recommend::{self, Details};
-use crate::scan::{hash_contents, stamp};
-use crate::{Database, Error, Kind, Level, display_path};
+use crate::scan::{CRASHED, hash_contents, stamp};
+use crate::{Database, Error, Kind, Level, ProblemKind, display_path};
 
 const NOT_EMPTY: &str = "it is no longer empty, so scan again first";
+const CHANGED: &str = "it changed after the last scan, so scan again first";
+const NOT_BROKEN: &str = "it is not certain that it is broken";
 const HARD_LINKED: &str = "it has several names (hard links), so moving one frees no space";
 
 /// A file to move, and the copy that makes it unnecessary.
@@ -36,6 +40,35 @@ pub struct PlannedMove {
     pub size: u64,
     file_hash: Hash,
     keep_hash: Hash,
+}
+
+/// A file that can go without a copy that stays, because it is no whole song.
+#[derive(Clone, Debug)]
+pub struct BrokenFile {
+    pub path: PathBuf,
+    pub damage: Damage,
+    /// How much of the song is left.
+    pub seconds: u32,
+    pub size: u64,
+    file_hash: Hash,
+}
+
+impl BrokenFile {
+    /// For the user.
+    pub fn describe(&self) -> String {
+        match self.damage {
+            Damage::Empty => "the file is empty".to_owned(),
+            Damage::NoSound => "there is no sound in it".to_owned(),
+            Damage::PartOfSong => {
+                let left = match (self.seconds / 60, self.seconds % 60) {
+                    (0, 1) => "1 second".to_owned(),
+                    (0, seconds) => format!("{seconds} seconds"),
+                    (minutes, seconds) => format!("{minutes}:{seconds:02} minutes"),
+                };
+                format!("the file is broken, with only {left} of music left")
+            }
+        }
+    }
 }
 
 /// Something that was not done, and why.
@@ -67,8 +100,8 @@ pub struct Plan {
     /// What the last scan looked for.
     pub kind: Kind,
     pub moves: Vec<PlannedMove>,
-    /// Empty files to move. Only `plan_empty` fills this.
-    pub empty: Vec<PathBuf>,
+    /// Broken files to move. Only `plan_empty` and `plan_broken` fill this.
+    pub broken: Vec<BrokenFile>,
     pub skipped: Vec<Skipped>,
     pub suggestions: Vec<Suggestion>,
     /// All files of the last scan's groups and Possible matches that are still there and
@@ -172,26 +205,116 @@ pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Err
 
 /// Plans to move the files that were empty in the last scan, without changing anything.
 pub fn plan_empty(database: &Database) -> Result<Plan, Error> {
-    let protected = database.protected_folders()?;
     let mut plan = Plan {
         kind: database.last_kind()?,
         ..Plan::default()
     };
-    for path in database.empty_files()? {
-        let reason = match fs::metadata(&path) {
-            // Usually moved by an earlier cleanup.
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => e.to_string(),
-            Ok(_) if is_protected(&path, &protected) => "it is in a protected folder".to_owned(),
-            Ok(metadata) if metadata.len() > 0 => NOT_EMPTY.to_owned(),
-            Ok(_) => {
-                plan.empty.push(path);
-                continue;
-            }
-        };
-        plan.skipped.push(Skipped::new(&path, reason));
+    find_broken(database, &[ProblemKind::Empty], None, &mut plan)?;
+    Ok(plan)
+}
+
+/// Plans to move files that are empty or hold no whole song, without changing anything.
+/// With names it plans exactly those, otherwise everything that could be moved, so also files
+/// with part of a song. Only move those after the user chose them.
+pub fn plan_broken(database: &Database, only: Option<&[PathBuf]>) -> Result<Plan, Error> {
+    let mut plan = Plan {
+        kind: database.last_kind()?,
+        ..Plan::default()
+    };
+    let kinds = [ProblemKind::Empty, ProblemKind::Invalid];
+    // Pictures are only checked for being empty.
+    let kinds = match plan.kind {
+        Kind::Music => &kinds[..],
+        Kind::Pictures => &kinds[..1],
+    };
+    let mut only: Option<HashSet<PathBuf>> =
+        only.map(|paths| paths.iter().map(|path| resolve(path)).collect());
+    find_broken(database, kinds, only.as_ref(), &mut plan)?;
+    if let Some(left) = &mut only {
+        for path in plan.broken.iter().map(|file| &file.path) {
+            left.remove(path);
+        }
+        for path in plan.skipped.iter().map(|skipped| &skipped.path) {
+            left.remove(path);
+        }
+        for path in left.iter() {
+            plan.skipped.push(Skipped::new(path, NOT_BROKEN));
+        }
     }
     Ok(plan)
+}
+
+fn find_broken(
+    database: &Database,
+    kinds: &[ProblemKind],
+    only: Option<&HashSet<PathBuf>>,
+    plan: &mut Plan,
+) -> Result<(), Error> {
+    let protected = database.protected_folders()?;
+    let entries = match kinds {
+        [ProblemKind::Empty] => HashMap::new(),
+        _ => database.entries()?,
+    };
+    let mut files = Vec::new();
+    for &kind in kinds {
+        let found = database.problem_files(kind)?.into_iter();
+        let found = found.filter(|path| only.is_none_or(|only| only.contains(path)));
+        files.extend(found.map(|path| (path, kind)));
+    }
+    let judge = |(path, kind): (PathBuf, ProblemKind)| -> Option<Result<BrokenFile, Skipped>> {
+        let skip = |reason: &str| Some(Err(Skipped::new(&path, reason)));
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            // Usually moved by an earlier cleanup.
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => return skip(&e.to_string()),
+        };
+        if is_protected(&path, &protected) {
+            return skip("it is in a protected folder");
+        }
+        if kind == ProblemKind::Empty {
+            if metadata.len() > 0 {
+                return skip(NOT_EMPTY);
+            }
+            return Some(Ok(BrokenFile {
+                path,
+                damage: Damage::Empty,
+                seconds: 0,
+                size: 0,
+                file_hash: blake3::hash(&[]).into(),
+            }));
+        }
+        let entry = entries.get(&path);
+        let unchanged = entry.filter(|entry| stamp(&metadata).ok() == Some(entry.stamp));
+        let Some(entry) = unchanged else {
+            return skip(CHANGED);
+        };
+        // The decoder crashed, so the whole song may still be there.
+        if entry.audio.as_ref().err().is_some_and(|e| e == CRASHED) {
+            return None;
+        }
+        let left = File::open(&path).and_then(|file| remains(&file));
+        let (damage, seconds) = match left {
+            Ok(Remains::Nothing) => (Damage::NoSound, 0),
+            Ok(Remains::Part(seconds)) => (Damage::PartOfSong, seconds),
+            Ok(Remains::Unsure) => return None,
+            Err(e) => return skip(&e.to_string()),
+        };
+        Some(Ok(BrokenFile {
+            damage,
+            seconds,
+            size: entry.stamp.size,
+            file_hash: entry.file_hash,
+            path,
+        }))
+    };
+    for judged in files.into_par_iter().filter_map(judge).collect::<Vec<_>>() {
+        match judged {
+            Ok(file) => plan.broken.push(file),
+            Err(skipped) => plan.skipped.push(skipped),
+        }
+    }
+    Ok(())
 }
 
 /// The files that the user did not choose to remove.
@@ -255,10 +378,7 @@ fn candidates(
                         file,
                     })
                 }
-                Ok(_) => {
-                    let reason = "it changed after the last scan, so scan again first";
-                    Err(Some(Skipped::new(&file.path, reason)))
-                }
+                Ok(_) => Err(Some(Skipped::new(&file.path, CHANGED))),
                 Err(e) => Err(Some(Skipped::new(&file.path, e))),
             }
         })
@@ -371,7 +491,7 @@ pub fn apply(
     let batch = database.next_batch()?;
     let mut changes = Changes::default();
     let leaving: HashSet<&PathBuf> = plan.moves.iter().map(|planned| &planned.path).collect();
-    let total = plan.moves.len() + plan.empty.len();
+    let total = plan.moves.len() + plan.broken.len();
     for (done, planned) in plan.moves.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -389,7 +509,8 @@ pub fn apply(
             Err(reason) => changes.skipped.push(Skipped::new(&planned.path, reason)),
         }
     }
-    for (done, path) in plan.empty.iter().enumerate() {
+    for (done, broken) in plan.broken.iter().enumerate() {
+        let path = &broken.path;
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -397,7 +518,7 @@ pub fn apply(
         let result = if is_protected(path, &protected) {
             Err("it is in a protected folder".to_owned())
         } else {
-            quarantine_empty(database, path, &folders, batch)?
+            quarantine_broken(database, broken, &folders, batch)?
         };
         match result {
             Ok(()) => changes.done.push(path.clone()),
@@ -428,6 +549,7 @@ fn quarantine_copy(
         original: planned.path.clone(),
         quarantined: PathBuf::new(),
         kept: Some(planned.keep.clone()),
+        damage: None,
         level: Some(planned.level),
         size: planned.size,
         file_hash: planned.file_hash,
@@ -438,26 +560,27 @@ fn quarantine_copy(
     result
 }
 
-fn quarantine_empty(
+fn quarantine_broken(
     database: &mut Database,
-    path: &Path,
+    broken: &BrokenFile,
     folders: &[PathBuf],
     batch: i64,
 ) -> Attempt {
     // Stays open until the move is done, so that nothing can be written to it on Windows.
-    let open_file = match recheck_empty(path) {
+    let open_file = match recheck_broken(broken) {
         Ok(file) => file,
         Err(reason) => return Ok(Err(reason)),
     };
     let entry = LoggedMove {
         id: 0,
         batch,
-        original: path.to_owned(),
+        original: broken.path.clone(),
         quarantined: PathBuf::new(),
         kept: None,
+        damage: Some(broken.damage),
         level: None,
-        size: 0,
-        file_hash: blake3::hash(&[]).into(),
+        size: broken.size,
+        file_hash: broken.file_hash,
         state: MoveState::Quarantining,
     };
     let result = quarantine(database, entry, folders);
@@ -541,12 +664,25 @@ fn recheck(planned: &PlannedMove) -> Result<(File, File), String> {
     Ok((file, keep))
 }
 
-/// Makes sure that the file is still empty. Returns it opened.
-fn recheck_empty(path: &Path) -> Result<File, String> {
-    let file = open_for_move(path).map_err(|e| e.to_string())?;
+/// Makes sure that the file is still what the plan saw, and as broken. Returns it opened.
+fn recheck_broken(broken: &BrokenFile) -> Result<File, String> {
+    let file = open_for_move(&broken.path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || is_online_only(&metadata) || metadata.len() > 0 {
-        return Err(NOT_EMPTY.to_owned());
+    if !metadata.is_file() || is_online_only(&metadata) || metadata.len() != broken.size {
+        let empty = broken.damage == Damage::Empty;
+        return Err(if empty { NOT_EMPTY } else { CHANGED }.to_owned());
+    }
+    if hash_contents(&file).map_err(|e| e.to_string())? != broken.file_hash {
+        return Err(CHANGED.to_owned());
+    }
+    let left = remains(&file).map_err(|e| e.to_string())?;
+    let as_broken = match broken.damage {
+        Damage::Empty => broken.size == 0,
+        Damage::NoSound => left == Remains::Nothing,
+        Damage::PartOfSong => matches!(left, Remains::Part(_)),
+    };
+    if !as_broken {
+        return Err(NOT_BROKEN.to_owned());
     }
     if link_count(&file).map_err(|e| e.to_string())? > 1 {
         return Err(HARD_LINKED.to_owned());
@@ -679,16 +815,26 @@ fn check_deletion(entry: &LoggedMove, kept_by: &HashMap<PathBuf, PathBuf>) -> Re
                 }
             }
         }
-    } else if entry.size > 0 {
-        return Err("this may be the last copy".to_owned());
     }
     let link = fs::symlink_metadata(&entry.quarantined).map_err(|e| e.to_string())?;
     if !link.is_file() {
         return Err("it is not a normal file".to_owned());
     }
-    let hash = File::open(&entry.quarantined).and_then(|file| hash_contents(&file));
-    if hash.map_err(|e| e.to_string())? != entry.file_hash {
+    let file = File::open(&entry.quarantined).map_err(|e| e.to_string())?;
+    if hash_contents(&file).map_err(|e| e.to_string())? != entry.file_hash {
         return Err("it changed while it was in quarantine".to_owned());
+    }
+    // Without a kept copy, the file must still be known to be broken.
+    let expendable = entry.kept.is_some()
+        || match entry.damage {
+            Some(Damage::Empty) => entry.size == 0,
+            Some(Damage::NoSound) => remains(&file).map_err(|e| e.to_string())? == Remains::Nothing,
+            // The user chose this file.
+            Some(Damage::PartOfSong) => true,
+            None => false,
+        };
+    if !expendable {
+        return Err("this may be the last copy".to_owned());
     }
     Ok(())
 }

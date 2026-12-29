@@ -3,6 +3,7 @@
 use std::fs::File;
 
 use rusty_chromaprint::{Configuration, Fingerprinter};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::TrackType;
 
@@ -61,13 +62,15 @@ pub fn decode(
         .default_track(TrackType::Audio)
         .ok_or(format::UNSUPPORTED)?;
     let id = track.id;
+    // The decoder cuts a song off after the length in its header. Some files say 0 there.
+    let options = AudioDecoderOptions::default().gapless(track.num_frames != Some(0));
     let mut decoder = track
         .codec_params
         .as_ref()
         .and_then(|params| params.audio())
         .and_then(|params| {
             symphonia::default::get_codecs()
-                .make_audio_decoder(params, &Default::default())
+                .make_audio_decoder(params, &options)
                 .ok()
         })
         .ok_or(format::UNSUPPORTED)?;

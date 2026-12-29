@@ -29,6 +29,7 @@ Usage: dupfinder <command> [--db FILE]
       --remove FILE         Move just this file, also if it is a Likely or Possible match.
                             Can be used more than once
       --empty               Move the empty files of the last scan instead
+      --broken              Move its empty music files and those without any sound instead
       --apply               Move them to quarantine
   quarantine list           Show the files in quarantine
   quarantine restore FILE...

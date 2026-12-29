@@ -13,7 +13,7 @@ use crate::group::Hash;
 use crate::{Error, Kind, Level, Problem, ProblemKind, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 7;
+const VERSION: i64 = 8;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -80,6 +80,16 @@ CREATE TABLE matches (
     error    REAL NOT NULL,
     reason   TEXT NOT NULL
 );
+";
+
+const UPGRADE_TO_8: &str = "
+-- What was wrong with a file that was moved without a copy that stays.
+ALTER TABLE moves ADD COLUMN damage TEXT;
+UPDATE moves SET damage = 'empty' WHERE length(kept) = 0;
+
+-- Songs with a wrong length in their header, and MP2, can be decoded now.
+DELETE FROM fingerprints WHERE items IS NULL;
+DELETE FROM notes WHERE notes IS NULL;
 ";
 
 const UPGRADE_TO_7: &str = "
@@ -186,6 +196,31 @@ impl MoveState {
     }
 }
 
+/// Why a file may be removed although it is not a duplicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    Empty,
+    /// There is no music in it.
+    NoSound,
+    /// Only part of a song is left. The user decides about each of these.
+    PartOfSong,
+}
+
+impl Damage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::NoSound => "no_sound",
+            Self::PartOfSong => "part_of_song",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        let mut all = [Self::Empty, Self::NoSound, Self::PartOfSong].into_iter();
+        all.find(|damage| damage.as_str() == name)
+    }
+}
+
 /// An entry in the undo log.
 #[derive(Clone, Debug)]
 pub struct LoggedMove {
@@ -193,8 +228,10 @@ pub struct LoggedMove {
     pub batch: i64,
     pub original: PathBuf,
     pub quarantined: PathBuf,
-    /// The copy that stayed. `None` for an empty file, which needs no copy.
+    /// The copy that stayed. `None` for a broken file, which needs no copy.
     pub kept: Option<PathBuf>,
+    /// What was wrong with it, if there is no such copy.
+    pub damage: Option<Damage>,
     /// How it matched that copy. Unknown for moves of older versions, but never Possible then.
     pub level: Option<Level>,
     pub size: u64,
@@ -300,7 +337,10 @@ impl Database {
             if version < 6 {
                 transaction.execute_batch(UPGRADE_TO_6)?;
             }
-            transaction.execute_batch(UPGRADE_TO_7)?;
+            if version < 7 {
+                transaction.execute_batch(UPGRADE_TO_7)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_8)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -567,12 +607,12 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The files that were empty in the last scan, ordered by path.
-    pub(crate) fn empty_files(&self) -> Result<Vec<PathBuf>, Error> {
+    /// The files with this problem in the last scan, ordered by path.
+    pub(crate) fn problem_files(&self, kind: ProblemKind) -> Result<Vec<PathBuf>, Error> {
         let mut query = self
             .0
             .prepare("SELECT path FROM problems WHERE kind = ?1 ORDER BY path")?;
-        let rows = query.query_map([ProblemKind::Empty.as_str()], |row| {
+        let rows = query.query_map([kind.as_str()], |row| {
             Ok(path_from_bytes(&row.get::<_, Vec<u8>>(0)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -641,7 +681,7 @@ impl Database {
     /// Returns the undo log entries in any of the given states, oldest first.
     pub(crate) fn moves(&self, states: &[MoveState]) -> Result<Vec<LoggedMove>, Error> {
         let mut query = self.0.prepare(
-            "SELECT id, batch, original, quarantined, kept, size, file_hash, state, level
+            "SELECT id, batch, original, quarantined, kept, size, file_hash, state, level, damage
              FROM moves ORDER BY id",
         )?;
         let path = |bytes: Vec<u8>| path_from_bytes(&bytes);
@@ -659,6 +699,9 @@ impl Database {
                 level: row
                     .get::<_, Option<String>>(8)?
                     .map(|name| Level::from_name(&name).unwrap_or(Level::Possible)),
+                damage: row
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|name| Damage::from_name(&name)),
                 size: row.get::<_, i64>(5)? as u64,
                 file_hash: row.get(6)?,
                 state: state.ok_or_else(unknown)?,
@@ -672,8 +715,9 @@ impl Database {
     /// Adds an undo log entry and returns its id. It is on disk when this returns.
     pub(crate) fn log_move(&mut self, entry: &LoggedMove) -> Result<i64, Error> {
         self.0.execute(
-            "INSERT INTO moves (batch, original, quarantined, kept, size, file_hash, state, level)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO moves
+                (batch, original, quarantined, kept, size, file_hash, state, level, damage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 entry.batch,
                 path_to_bytes(&entry.original),
@@ -683,6 +727,7 @@ impl Database {
                 entry.file_hash,
                 entry.state.as_str(),
                 entry.level.map(Level::as_str),
+                entry.damage.map(Damage::as_str),
             ],
         )?;
         Ok(self.0.last_insert_rowid())

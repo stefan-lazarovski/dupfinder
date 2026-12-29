@@ -258,35 +258,66 @@ fn pictures_and_music_have_their_own_folders_and_results() {
 }
 
 #[test]
-fn empty_files_move_from_the_problems() {
+fn broken_files_move_from_the_problems() {
     let (fixture, results) = Fixture::new();
     let session = &fixture.session;
+    let ticked = |results: &Results| -> Vec<usize> {
+        let rows = results.problems.iter().filter(|row| row.suggested);
+        rows.map(|row| row.id.unwrap()).collect()
+    };
+    assert_eq!(ticked(&results).len(), 6);
+    // Half a song is offered, but not ticked.
+    let song = files(&results).find(|file| file.name.ends_with(".mp3"));
+    let mut bytes = fs::read(session.file(song.unwrap().id).unwrap()).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    bytes.extend(vec![0; 2 * bytes.len()]);
+    fs::write(fixture.root.join("music/part.mp3"), bytes).unwrap();
     let before = fixture.files();
-    let empty = |results: &Results| results.problems.iter().filter(|row| row.empty).count();
-    assert_eq!(empty(&results), 1);
+    let results = session.scan(&|_| {}).unwrap().unwrap();
+    let suggestions = ticked(&results);
+    assert_eq!(suggestions.len(), 6);
+    let part = |results: &Results| {
+        let mut rows = results.problems.iter();
+        let row = rows.find(|row| row.path.ends_with("part.mp3")).unwrap();
+        assert!(!row.suggested && row.detail.contains("of music left"));
+        row.id
+    };
+    let id = part(&results).unwrap();
 
-    let checked = session.check_empty().unwrap();
-    assert_eq!((checked.files, checked.skipped.len()), (1, 0));
-    assert_eq!(session.clean(&|_| {}).unwrap().files, 1);
+    let checked = session.check_broken(&suggestions).unwrap();
+    assert_eq!((checked.files, checked.parts), (6, 0));
+    assert!(checked.skipped.is_empty() && checked.bytes > 0);
+    assert_eq!(session.clean(&|_| {}).unwrap().files, 6);
     let after = session.results().unwrap().unwrap();
-    assert_eq!(after.problems.len(), results.problems.len() - 1);
+    assert_eq!(after.problems.len(), results.problems.len() - 6);
     assert_eq!(suggested(&after), suggested(&results));
-    assert_eq!(session.quarantine().unwrap()[0].kept, None);
-
+    assert!(part(&after).is_some());
+    let rows = session.quarantine().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.kept.is_none() && row.damage.is_some())
+    );
     session.restore(&fixture.quarantine_ids()).unwrap();
     assert_eq!(fixture.files(), before);
-    assert_eq!(empty(&session.results().unwrap().unwrap()), 1);
+
+    let checked = session.check_broken(&[id]).unwrap();
+    assert_eq!((checked.files, checked.parts), (1, 1));
+    // Songs are not broken, and broken files are no duplicates.
+    let song = files(&results).next().unwrap().id;
+    assert_eq!(session.check_broken(&[song]).unwrap().files, 0);
+    assert_eq!(session.check(&[id]).unwrap().files, 0);
 
     // Protected files are still listed, but cannot be moved.
     session.protect(&[fixture.root.join("music")]).unwrap();
     let guarded = session.results().unwrap().unwrap();
     assert_eq!(guarded.problems.len(), results.problems.len());
-    assert_eq!(empty(&guarded), 0);
-    assert_eq!(session.check_empty().unwrap().files, 0);
+    assert!(guarded.problems.iter().all(|row| row.id.is_none()));
+    assert_eq!(session.check_broken(&suggestions).unwrap().files, 0);
+    assert_eq!(fixture.files(), before);
 
     // Without results on the screen there is nothing to confirm.
     session.set_kind("pictures").unwrap();
-    assert!(session.check_empty().is_err());
+    assert!(session.check_broken(&suggestions).is_err());
 }
 
 #[test]

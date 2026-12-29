@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dupfinder_core::cleanup::{self, Changes, Plan, Skipped};
+use dupfinder_core::cleanup::{self, BrokenFile, Changes, Damage, Plan, Skipped};
 use dupfinder_core::{Database, Kind, Level, display_path};
 
 use crate::{Args, Result, print};
@@ -11,18 +11,33 @@ use crate::{Args, Result, print};
 pub fn clean(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Result<ExitCode> {
     let apply = args.flag("--apply");
     let empty = args.flag("--empty");
+    let broken = args.flag("--broken");
     let remove = args.values("--remove")?;
+    let mut parts: Vec<BrokenFile> = Vec::new();
     args.none()?;
-    if empty && !remove.is_empty() {
-        return Err("use either --empty or --remove".into());
+    if [empty, broken, !remove.is_empty()]
+        .into_iter()
+        .filter(|&f| f)
+        .count()
+        > 1
+    {
+        return Err("use only one of --empty, --broken and --remove".into());
     }
-    let plan = if empty {
+    let plan = if broken {
+        let mut plan = cleanup::plan_broken(database, None)?;
+        // Whether part of a song is worth keeping is up to the user, who decides in the window.
+        let whole = |file: &BrokenFile| file.damage != Damage::PartOfSong;
+        let (gone, partly) = plan.broken.into_iter().partition(whole);
+        plan.broken = gone;
+        parts = partly;
+        plan
+    } else if empty {
         cleanup::plan_empty(database)?
     } else {
         cleanup::plan(database, (!remove.is_empty()).then_some(remove.as_slice()))?
     };
     if !apply {
-        print(&describe(&plan))?;
+        print(&describe(&plan, &parts))?;
         return Ok(ExitCode::SUCCESS);
     }
     let changes = cleanup::apply(database, &plan, cancel, &|_, _| {})?;
@@ -107,7 +122,13 @@ fn list(database: &Database) -> Result<String> {
         text += &format!("{}\n", display_path(&entry.original));
         text += &match &entry.kept {
             Some(kept) => format!("    kept: {}\n", display_path(kept)),
-            None => "    empty file\n".to_owned(),
+            None => match entry.damage {
+                Some(Damage::Empty) => "    empty file\n",
+                Some(Damage::NoSound) => "    no sound in it\n",
+                Some(Damage::PartOfSong) => "    only part of a song\n",
+                None => "    no copy was kept\n",
+            }
+            .to_owned(),
         };
     }
     let bytes = entries.iter().map(|entry| entry.size).sum();
@@ -141,7 +162,8 @@ fn describe_skipped<'a>(skipped: impl IntoIterator<Item = &'a Skipped>) -> Strin
     }
 }
 
-fn describe(plan: &Plan) -> String {
+/// `parts` are files that are listed but not moved.
+fn describe(plan: &Plan, parts: &[BrokenFile]) -> String {
     let (what, check) = match plan.kind {
         Kind::Music => ("song", "Listen"),
         Kind::Pictures => ("picture", "Look"),
@@ -157,8 +179,17 @@ fn describe(plan: &Plan) -> String {
         text += &format!("keep  {}\n", display_path(&planned.keep));
         text += &format!("      {level}; kept because {}\n\n", planned.reason);
     }
-    for path in &plan.empty {
-        text += &format!("move  {}\n      the file is empty\n\n", display_path(path));
+    for file in &plan.broken {
+        let path = display_path(&file.path);
+        text += &format!("move  {path}\n      {}\n\n", file.describe());
+    }
+    if !parts.is_empty() {
+        text += "Listen to these first. They can only be moved in the window:\n";
+        for file in parts {
+            let path = display_path(&file.path);
+            text += &format!("  {path}\n      {}\n", file.describe());
+        }
+        text.push('\n');
     }
     if !plan.suggestions.is_empty() {
         text += &format!(
@@ -174,13 +205,14 @@ fn describe(plan: &Plan) -> String {
         text.push('\n');
     }
     text += &describe_skipped(&plan.skipped);
-    let bytes = plan.moves.iter().map(|planned| planned.size).sum();
+    let bytes = plan.moves.iter().map(|planned| planned.size);
+    let bytes = bytes.chain(plan.broken.iter().map(|file| file.size)).sum();
     text += &format!(
         "{} files would be moved to quarantine, {}. Nothing was changed.",
-        plan.moves.len() + plan.empty.len(),
+        plan.moves.len() + plan.broken.len(),
         megabytes(bytes)
     );
-    if !plan.moves.is_empty() || !plan.empty.is_empty() {
+    if !plan.moves.is_empty() || !plan.broken.is_empty() {
         text += "\nTo move them, run the same command with --apply";
     }
     text

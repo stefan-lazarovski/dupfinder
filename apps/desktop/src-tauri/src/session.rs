@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use dupfinder_core::cleanup::{self, Changes, Plan, Skipped};
+use dupfinder_core::cleanup::{self, Changes, Damage, Plan, Skipped};
 use dupfinder_core::{
     Database, Kind, Level, Options, Outcome, Progress, Report, display_path, scan,
 };
@@ -68,6 +68,8 @@ pub struct Checked {
     pub files: usize,
     pub likely: usize,
     pub possible: usize,
+    /// Broken files with part of a song.
+    pub parts: usize,
     pub bytes: u64,
     pub skipped: Vec<SkippedRow>,
 }
@@ -83,8 +85,10 @@ pub struct Done {
 pub struct QuarantineRow {
     pub id: i64,
     pub path: String,
-    /// `None` for an empty file.
+    /// `None` for a broken file.
     pub kept: Option<String>,
+    /// What is wrong with a broken file.
+    pub damage: Option<&'static str>,
     pub size: u64,
 }
 
@@ -247,10 +251,10 @@ impl Session {
 
     fn build(&self, database: &Database) -> Result<Option<Results>> {
         let plan = cleanup::plan(database, None).map_err(message)?;
-        let empty = cleanup::plan_empty(database).map_err(message)?;
+        let broken = cleanup::plan_broken(database, None).map_err(message)?;
         let current = self.current();
         let report = current.report.as_ref();
-        Ok(report.map(|report| results::build(report, &plan, &empty, &current.ids)))
+        Ok(report.map(|report| results::build(report, &plan, &broken, &current.ids)))
     }
 
     /// A file of the current results.
@@ -261,26 +265,32 @@ impl Session {
     /// Checks which of the chosen files can be moved. `clean` then moves exactly those.
     pub fn check(&self, ids: &[usize]) -> Result<Checked> {
         self.run(|database| {
-            self.current().plan = None;
-            let paths: Option<Vec<PathBuf>> = ids.iter().map(|&id| self.file(id)).collect();
-            let paths = paths.ok_or("These results are out of date. Please scan again.")?;
+            let paths = self.chosen(ids)?;
             let plan = cleanup::plan(database, Some(&paths)).map_err(message)?;
             Ok(self.confirm(plan))
         })
     }
 
-    /// Checks which empty files can be moved. `clean` then moves exactly those.
-    pub fn check_empty(&self) -> Result<Checked> {
+    /// The same for broken files, which are not duplicates.
+    pub fn check_broken(&self, ids: &[usize]) -> Result<Checked> {
         self.run(|database| {
-            let mut current = self.current();
-            current.plan = None;
-            if current.report.is_none() {
-                return Err("These results are out of date. Please scan again.".into());
-            }
-            drop(current);
-            let plan = cleanup::plan_empty(database).map_err(message)?;
+            let paths = self.chosen(ids)?;
+            let plan = cleanup::plan_broken(database, Some(&paths)).map_err(message)?;
             Ok(self.confirm(plan))
         })
+    }
+
+    /// Forgets the previous choice, and returns the files of the new one.
+    fn chosen(&self, ids: &[usize]) -> Result<Vec<PathBuf>> {
+        let mut current = self.current();
+        current.plan = None;
+        let paths: Option<Vec<PathBuf>> = ids
+            .iter()
+            .map(|&id| current.ids.path(id).cloned())
+            .collect();
+        paths
+            .filter(|_| current.report.is_some())
+            .ok_or_else(|| "These results are out of date. Please scan again.".into())
     }
 
     /// Remembers the plan until the user confirms it.
@@ -291,18 +301,24 @@ impl Session {
                 .filter(|planned| planned.level == level)
                 .count()
         };
+        let sizes = plan.moves.iter().map(|planned| planned.size);
         let checked = Checked {
-            files: plan.moves.len() + plan.empty.len(),
+            files: plan.moves.len() + plan.broken.len(),
             likely: at(Level::Likely),
             possible: at(Level::Possible),
-            bytes: plan.moves.iter().map(|planned| planned.size).sum(),
+            parts: plan
+                .broken
+                .iter()
+                .filter(|file| file.damage == Damage::PartOfSong)
+                .count(),
+            bytes: sizes.chain(plan.broken.iter().map(|file| file.size)).sum(),
             skipped: skipped_rows(&plan.skipped),
         };
         self.current().plan = Some(plan);
         checked
     }
 
-    /// Moves the files of the last `check` or `check_empty` to quarantine.
+    /// Moves the files of the last `check` or `check_broken` to quarantine.
     pub fn clean(&self, progress: &(dyn Fn(ProgressText) + Sync)) -> Result<Done> {
         self.run(|database| {
             let plan = self.current().plan.take();
@@ -337,6 +353,7 @@ impl Session {
                 id: entry.id,
                 path: display_path(&entry.original),
                 kept: entry.kept.as_deref().map(display_path),
+                damage: entry.damage.map(Damage::as_str),
                 size: entry.size,
             });
             Ok(rows.collect())

@@ -1,9 +1,10 @@
 //! Turns the last scan and the suggested cleanup into rows for the window.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use dupfinder_core::cleanup::Plan;
+use dupfinder_core::cleanup::{BrokenFile, Damage, Plan};
 use dupfinder_core::{Details, Kind, Level, ProblemKind, Report, display_path};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -60,10 +61,12 @@ pub struct Better {
 
 #[derive(Debug, Serialize)]
 pub struct ProblemRow {
+    /// Only broken files that can be moved to quarantine have one.
+    pub id: Option<usize>,
     pub path: String,
     pub detail: String,
-    /// Whether it is an empty file that can be moved to quarantine.
-    pub empty: bool,
+    /// Ticked at first. Files with part of a song are not.
+    pub suggested: bool,
 }
 
 /// Gives each file an id. Ids are never used again for another file, so an outdated window
@@ -86,7 +89,8 @@ impl Ids {
             .possible
             .iter()
             .flat_map(|found| [&found.a, &found.b]);
-        for path in grouped.chain(possible) {
+        let problems = report.problems.iter().map(|problem| &problem.path);
+        for path in grouped.chain(possible).chain(problems) {
             if !self.ids.contains_key(path) {
                 self.ids.insert(path.clone(), self.first + self.paths.len());
                 self.paths.push(path.clone());
@@ -103,8 +107,8 @@ impl Ids {
     }
 }
 
-/// `empty` is the plan for the empty files.
-pub fn build(report: &Report, plan: &Plan, empty: &Plan, ids: &Ids) -> Results {
+/// `broken` is the plan for all broken files.
+pub fn build(report: &Report, plan: &Plan, broken: &Plan, ids: &Ids) -> Results {
     let mut builder = Builder {
         kind: report.kind,
         ids,
@@ -149,26 +153,38 @@ pub fn build(report: &Report, plan: &Plan, empty: &Plan, ids: &Ids) -> Results {
         })
         .collect();
     groups.extend(possible);
-    let removable: HashSet<&PathBuf> = empty.empty.iter().collect();
-    let left_alone: HashMap<&PathBuf, &str> = empty
+    let removable: HashMap<&PathBuf, &BrokenFile> = broken
+        .broken
+        .iter()
+        .map(|file| (&file.path, file))
+        .collect();
+    let left_alone: HashMap<&PathBuf, &str> = broken
         .skipped
         .iter()
         .map(|skipped| (&skipped.path, skipped.reason.as_str()))
         .collect();
     let problems = report.problems.iter().filter_map(|problem| {
-        let row = |detail, empty| ProblemRow {
-            path: display_path(&problem.path),
-            detail,
-            empty,
+        let path = &problem.path;
+        let mut row = ProblemRow {
+            id: None,
+            path: display_path(path),
+            detail: problem.detail.clone(),
+            suggested: false,
         };
-        let detail = &problem.detail;
-        if problem.kind != ProblemKind::Empty || removable.contains(&problem.path) {
-            let empty = problem.kind == ProblemKind::Empty;
-            return Some(row(detail.clone(), empty));
+        if let Some(file) = removable.get(path) {
+            row.id = ids.id(path);
+            row.detail = file.describe();
+            row.suggested = file.damage != Damage::PartOfSong;
+        } else if let Some(reason) = left_alone.get(path) {
+            row.detail += &format!(" ({reason})");
+        } else if matches!(problem.kind, ProblemKind::Empty | ProblemKind::Invalid)
+            && path
+                .metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            return None; // Gone, for example after a cleanup.
         }
-        // Otherwise it is gone, for example after a cleanup.
-        let reason = left_alone.get(&problem.path)?;
-        Some(row(format!("{detail} ({reason})"), false))
+        Some(row)
     });
     Results {
         groups,

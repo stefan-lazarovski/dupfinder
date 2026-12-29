@@ -740,6 +740,9 @@ struct Checked {
     is_new: bool,
 }
 
+/// The decoder gave up on this file, so nothing is known about it.
+pub(crate) const CRASHED: &str = "this file cannot be read";
+
 /// Gets a file's hashes, reading it only if needed.
 fn check(path: &Path, kind: Kind, stored: Option<&Entry>) -> Result<Checked, Problem> {
     let unreadable = |e: io::Error| Problem::new(path, ProblemKind::Unreadable, e);
@@ -769,7 +772,7 @@ fn check(path: &Path, kind: Kind, stored: Option<&Entry>) -> Result<Checked, Pro
     }));
     let audio = match read {
         Ok(result) => result.map_err(unreadable)?,
-        Err(_) => Err("this file cannot be read".to_owned()),
+        Err(_) => Err(CRASHED.to_owned()),
     };
     let after = file
         .metadata()

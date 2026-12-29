@@ -100,6 +100,9 @@ fn full_plan_covers_every_case() {
         "ogg",
         "cut-off-flac",
         "text",
+        "web-page",
+        "zeros",
+        "only-a-tag",
     ] {
         assert!(found.contains(variant), "missing {variant}");
     }
@@ -151,7 +154,7 @@ fn same_seed_repeats_and_other_seed_differs() {
         .manifest
         .files
         .iter()
-        .filter(|f| !["empty", "text"].contains(&f.variant.as_str()))
+        .filter(|f| f.song.is_some() || f.variant == "random-bytes")
     {
         assert_ne!(shared().files[&file.path], other.files[&file.path]);
     }

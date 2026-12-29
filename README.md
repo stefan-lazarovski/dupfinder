@@ -19,7 +19,9 @@ Scanning never changes your files. Cleaning up moves files to a folder called
 `.dupfinder-quarantine`, inside the folder you scanned. You can restore them until you
 delete them, and at least one copy of each song always stays.
 
-Empty files (0 bytes) are listed under Problems, and can be moved to quarantine from there.
+Problems lists files that are no usable songs. Empty files and files without any sound can be
+moved to quarantine from there. If part of a song is left, the file is not ticked, so listen
+first. Files that cannot be judged, such as WMA, are never offered.
 
 Scan results and the undo log are in `%LOCALAPPDATA%\dupfinder-data`. Uninstalling
 keeps them, so files in quarantine can still be restored.

@@ -391,15 +391,23 @@ fn a_crash_at_any_step_loses_nothing() {
 
 #[test]
 fn an_upgrade_keeps_the_undo_log() {
-    let to_6 = "ALTER TABLE moves DROP COLUMN level;";
+    let to_7 = "ALTER TABLE moves DROP COLUMN damage;";
+    let to_6 = "ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;";
     let to_5 = format!("{to_6} DROP TABLE looks;");
-    let to_4 = "ALTER TABLE moves DROP COLUMN level; DROP TABLE looks; DROP TABLE last_scan;
+    let to_4 = "ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;
+        DROP TABLE looks; DROP TABLE last_scan;
         ALTER TABLE scanned_folders RENAME TO new_folders;
         CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
         INSERT INTO scanned_folders SELECT path FROM new_folders;
         DROP TABLE new_folders;";
     let to_3 = format!("{to_4} DROP TABLE notes;");
-    for (version, undo) in [(3, to_3.as_str()), (4, to_4), (5, &to_5), (6, to_6)] {
+    for (version, undo) in [
+        (3, to_3.as_str()),
+        (4, to_4),
+        (5, &to_5),
+        (6, to_6),
+        (7, to_7),
+    ] {
         let (fixture, _, extra) = two_copies();
         fixture.apply(&fixture.plan(&[]));
         // Take the database back to an older version.
@@ -409,7 +417,8 @@ fn an_upgrade_keeps_the_undo_log() {
         drop(old);
         assert_eq!(fixture.in_quarantine(), 1);
         let entry = quarantined(&fixture.database()).unwrap().remove(0);
-        assert_eq!(entry.level, None);
+        assert_eq!(entry.level.is_some(), version == 7);
+        assert_eq!(entry.damage, None);
         assert_eq!(fixture.restore_all().done, [extra]);
         // What an older version moved can also still be deleted.
         fixture.apply(&fixture.plan(&[]));
@@ -422,6 +431,19 @@ fn an_upgrade_keeps_the_undo_log() {
         assert_eq!(fixture.database().last_kind().unwrap(), Kind::Music);
         assert_eq!(fixture.scan().files_read, 0, "version {version}");
     }
+}
+
+#[test]
+fn empty_files_that_version_7_moved_can_be_deleted() {
+    let (fixture, empty) = one_empty();
+    fixture.apply(&empty_plan(&fixture));
+    let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
+    old.execute_batch("ALTER TABLE moves DROP COLUMN damage; PRAGMA user_version = 7;")
+        .unwrap();
+    drop(old);
+    let entry = quarantined(&fixture.database()).unwrap().remove(0);
+    assert_eq!(entry.damage, Some(Damage::Empty));
+    assert_eq!(fixture.delete_all().done, [empty]);
 }
 
 /// The bytes of a generated picture.
@@ -754,6 +776,10 @@ fn one_empty() -> (Fixture, PathBuf) {
     (fixture, empty)
 }
 
+fn paths(plan: &Plan) -> Vec<PathBuf> {
+    plan.broken.iter().map(|file| file.path.clone()).collect()
+}
+
 fn empty_plan(fixture: &Fixture) -> Plan {
     plan_empty(&fixture.database()).unwrap()
 }
@@ -763,16 +789,16 @@ fn only_empty_files_are_moved_and_restored() {
     let (fixture, empty) = one_empty();
     let before = fixture.files();
     let normal = fixture.plan(&[]);
-    assert!(normal.empty.is_empty());
+    assert!(normal.broken.is_empty());
     assert_eq!(normal.moves.len(), 1);
     assert!(fixture.plan(&[&empty]).moves.is_empty());
 
     let plan = empty_plan(&fixture);
     assert!(plan.moves.is_empty() && plan.skipped.is_empty());
-    assert_eq!(plan.empty, std::slice::from_ref(&empty));
+    assert_eq!(paths(&plan), std::slice::from_ref(&empty));
     assert_eq!(fixture.apply(&plan).done, std::slice::from_ref(&empty));
     assert_eq!(fixture.in_quarantine(), 1);
-    assert!(empty_plan(&fixture).empty.is_empty());
+    assert!(empty_plan(&fixture).broken.is_empty());
 
     assert_eq!(fixture.restore_all().done, [empty]);
     assert_eq!(fixture.files(), before);
@@ -815,7 +841,7 @@ fn protected_empty_files_stay() {
     let old_plan = empty_plan(&fixture);
     fixture.database().protect(empty.parent().unwrap()).unwrap();
     let plan = empty_plan(&fixture);
-    assert!(plan.empty.is_empty());
+    assert!(plan.broken.is_empty());
     assert_eq!(reasons(&plan.skipped), ["it is in a protected folder"]);
     assert!(fixture.apply(&old_plan).done.is_empty());
     assert!(empty.exists());
@@ -850,6 +876,190 @@ fn a_crash_while_moving_empty_files_is_settled() {
         assert_eq!(fixture.in_quarantine(), usize::from(step == "changed"));
         fixture.restore_all();
         assert_eq!(fixture.files(), before);
+    }
+}
+
+const PAGE: &[u8] = b"<!DOCTYPE html><p>File not found</p>";
+
+/// A web page, a song that is mostly zeros, and files that are not known to be broken, scanned.
+fn broken_songs() -> (Fixture, PathBuf, PathBuf) {
+    let fixture = Fixture::new();
+    fixture.write("a.mp3", &mp3(1));
+    let page = fixture.write("sub/page.mp3", PAGE);
+    let part = fixture.write("part.mp3", &[&mp3(2)[..], &[0; 900_000]].concat());
+    // Damaged, but in a format that cannot be judged.
+    fixture.write("cut.flac", &[&b"fLaC"[..], &[7; 5000]].concat());
+    fixture.scan();
+    (fixture, page, part)
+}
+
+fn broken_plan(fixture: &Fixture, only: &[&PathBuf]) -> Plan {
+    let only: Vec<_> = only.iter().map(|path| path.to_path_buf()).collect();
+    let only = (!only.is_empty()).then_some(only.as_slice());
+    plan_broken(&fixture.database(), only).unwrap()
+}
+
+#[test]
+fn broken_files_are_moved_restored_and_deleted() {
+    let (fixture, page, part) = broken_songs();
+    let before = fixture.files();
+    let all = broken_plan(&fixture, &[]);
+    assert_eq!(paths(&all), [part.clone(), page.clone()]);
+    assert_eq!(all.broken[0].damage, Damage::PartOfSong);
+    assert_eq!(all.broken[1].damage, Damage::NoSound);
+    assert!(all.broken[0].seconds > 0 && all.skipped.is_empty());
+    // The other ways to clean up leave them alone.
+    assert!(fixture.plan(&[]).broken.is_empty());
+    assert!(fixture.plan(&[&page]).moves.is_empty());
+    assert!(empty_plan(&fixture).broken.is_empty());
+
+    // Only the chosen file moves.
+    let chosen = broken_plan(&fixture, &[&page]);
+    assert_eq!(fixture.apply(&chosen).done, std::slice::from_ref(&page));
+    assert!(part.exists());
+    assert_eq!(
+        paths(&broken_plan(&fixture, &[])),
+        std::slice::from_ref(&part)
+    );
+    fixture.restore_all();
+    assert_eq!(fixture.files(), before);
+
+    fixture.apply(&broken_plan(&fixture, &[]));
+    assert_eq!(fixture.in_quarantine(), 2);
+    assert_eq!(fixture.delete_all().done.len(), 2);
+    assert_eq!(fixture.files().len(), before.len() - 2);
+}
+
+#[test]
+fn usable_and_unknown_files_are_not_called_broken() {
+    let (fixture, ..) = broken_songs();
+    let others = ["a.mp3", "cut.flac", "missing.mp3"].map(|name| fixture.music().join(name));
+    let plan = broken_plan(&fixture, &others.each_ref());
+    assert!(plan.broken.is_empty());
+    assert_eq!(reasons(&plan.skipped), [NOT_BROKEN; 3]);
+}
+
+#[test]
+fn broken_files_that_changed_or_are_protected_stay() {
+    let (fixture, page, part) = broken_songs();
+    let early = broken_plan(&fixture, &[]);
+    fs::write(&page, mp3(3)).unwrap();
+    assert_eq!(reasons(&broken_plan(&fixture, &[&page]).skipped), [CHANGED]);
+    // Same size and time as before, so only its contents tell.
+    let time = fs::metadata(&part).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&part).unwrap();
+    *bytes.last_mut().unwrap() = 1;
+    fs::write(&part, bytes).unwrap();
+    let file = File::options().write(true).open(&part).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    let changes = fixture.apply(&early);
+    assert!(changes.done.is_empty());
+    assert_eq!(reasons(&changes.skipped), [CHANGED; 2]);
+
+    let (fixture, page, _) = broken_songs();
+    let early = broken_plan(&fixture, &[&page]);
+    fixture.database().protect(page.parent().unwrap()).unwrap();
+    let protected = ["it is in a protected folder"];
+    assert_eq!(reasons(&broken_plan(&fixture, &[&page]).skipped), protected);
+    assert_eq!(reasons(&fixture.apply(&early).skipped), protected);
+
+    let (fixture, page, _) = broken_songs();
+    fs::hard_link(&page, page.with_file_name("other.txt")).unwrap();
+    let changes = fixture.apply(&broken_plan(&fixture, &[&page]));
+    assert_eq!(reasons(&changes.skipped), [HARD_LINKED]);
+}
+
+#[test]
+fn deleting_checks_again_that_a_file_is_broken() {
+    let (fixture, page, _) = broken_songs();
+    fixture.apply(&broken_plan(&fixture, &[&page]));
+    let entry = quarantined(&fixture.database()).unwrap().remove(0);
+    assert_eq!((&entry.kept, entry.damage), (&None, Some(Damage::NoSound)));
+    fs::write(&entry.quarantined, mp3(3)).unwrap();
+    let changed = ["it changed while it was in quarantine"];
+    assert_eq!(reasons(&fixture.delete_all().skipped), changed);
+    fs::write(&entry.quarantined, PAGE).unwrap();
+
+    // A log entry that claims to be about a broken file, or says nothing, is not enough.
+    let song = mp3(4);
+    let last = "this may be the last copy";
+    for damage in [Some(Damage::NoSound), Some(Damage::Empty), None] {
+        let mut wrong = entry.clone();
+        wrong.damage = damage;
+        wrong.size = song.len() as u64;
+        wrong.file_hash = blake3::hash(&song).into();
+        fs::write(&entry.quarantined, &song).unwrap();
+        assert_eq!(check_deletion(&wrong, &HashMap::new()), Err(last.into()));
+    }
+    fs::write(&entry.quarantined, PAGE).unwrap();
+    assert_eq!(fixture.delete_all().done, [page]);
+}
+
+#[test]
+fn a_crash_while_moving_broken_files_is_settled() {
+    for step in ["logged", "changed"] {
+        let (fixture, page, _) = broken_songs();
+        let before = fixture.files();
+        let plan = broken_plan(&fixture, &[&page]);
+        crash_at(step, || drop(fixture.apply(&plan)));
+        assert!(recover(&mut fixture.database()).unwrap().is_empty());
+        assert_eq!(fixture.in_quarantine(), usize::from(step == "changed"));
+        fixture.restore_all();
+        assert_eq!(fixture.files(), before);
+    }
+}
+
+/// Every file of the test set that is a song must stay out of the plan.
+#[test]
+fn no_song_of_the_test_set_is_broken() {
+    let fixture = Fixture::new();
+    let config = Config {
+        seed: 3,
+        songs: 1,
+        detailed: 1,
+        target_secs: 45.0,
+    };
+    let manifest = testset::generate(&fixture.music(), config).unwrap();
+    fixture.scan();
+    let plan = broken_plan(&fixture, &[]);
+    let names: Vec<_> = plan
+        .broken
+        .iter()
+        .map(|file| {
+            (
+                file.path.file_name().unwrap().to_str().unwrap(),
+                file.damage,
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("empty.mp3", Damage::Empty),
+            ("page.mp3", Damage::NoSound),
+            ("random.mp3", Damage::NoSound),
+            ("tag.mp3", Damage::NoSound),
+            ("text.flac", Damage::NoSound),
+            ("zeros.mp3", Damage::NoSound),
+        ]
+    );
+    // The second check agrees, also when the file is damaged further.
+    let songs = manifest.files.iter().filter(|file| file.song.is_some());
+    for file in songs {
+        let path = file
+            .path
+            .split('/')
+            .fold(fixture.music(), |dir, part| dir.join(part));
+        let bytes = fs::read(&path).unwrap();
+        let huge_tag = b"ID3\x04\0\0\x7F\x7F\x7F\x7F";
+        let other = fixture.root.join("damaged");
+        let damaged = [&huge_tag[..], &[b'x'; 5000], &bytes].concat();
+        for bytes in [bytes, damaged] {
+            fs::write(&other, bytes).unwrap();
+            let left = remains(&File::open(&other).unwrap()).unwrap();
+            assert_ne!(left, Remains::Nothing, "{}", file.path);
+        }
     }
 }
 

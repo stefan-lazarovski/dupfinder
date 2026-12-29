@@ -4,6 +4,7 @@ mod compare;
 mod fingerprint;
 mod format;
 mod notes;
+mod remains;
 
 use format::Container;
 use std::fmt;
@@ -19,6 +20,7 @@ pub use compare::{Comparison, MAX_WINDOW_ERROR, compare};
 pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint, fingerprint_and_notes};
 pub use format::{Format, format, to_wav};
 pub use notes::{NOTES_VERSION, NoteComparison, Notes, compare_notes, notes};
+pub use remains::{Remains, remains};
 
 #[derive(Debug)]
 pub enum AudioError {
@@ -324,6 +326,26 @@ mod tests {
         // 128 kbps at 44.1 kHz: the info frame is 417 bytes long.
         assert_eq!(audio[417], 0xFF);
         assert_eq!(hash(&audio).unwrap(), hash(&audio[417..]).unwrap());
+    }
+
+    /// Some programs write "0 frames" into the info frame, although a whole song follows.
+    #[test]
+    fn songs_that_claim_to_have_no_frames_are_decoded() {
+        // Long enough for a fingerprint.
+        let mut song = noise(44_100);
+        song.left = song.left.repeat(3);
+        song.right = song.right.repeat(3);
+        for mono in [false, true] {
+            let mut encoding = xtask::mp3::Encoding::cbr(xtask::mp3::Bitrate::Kbps128);
+            encoding.mono = mono;
+            let right = xtask::mp3::encode(&song, encoding).unwrap();
+            let wrong = xtask::mp3::claim_no_frames(right.clone()).unwrap();
+            assert!(wrong != right);
+            assert_eq!(hash(&wrong).unwrap(), hash(&right).unwrap());
+            let lengths = [right, wrong].map(|bytes| with_file(&bytes, fingerprint).unwrap().len());
+            // Nothing is cut off at the ends now.
+            assert!(lengths[1].abs_diff(lengths[0]) <= 1, "{lengths:?}");
+        }
     }
 
     #[test]

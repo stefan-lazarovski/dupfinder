@@ -25,7 +25,8 @@ export type FileRow = {
   better: { id: number; name: string; level: Level; reason: string } | null
 }
 export type GroupRow = { level: Level; reason: string; files: FileRow[] }
-export type Problem = { path: string; detail: string; empty: boolean }
+/** Only broken files that can be moved have an `id`. */
+export type Problem = { id: number | null; path: string; detail: string; suggested: boolean }
 export type Results = { groups: GroupRow[]; problems: Problem[]; files: number }
 export type Skipped = { path: string; reason: string }
 export type Start = {
@@ -36,9 +37,15 @@ export type Start = {
   warnings: Skipped[]
 }
 export type Progress = { text: string; done: number; total: number }
-export type Checked = { files: number; likely: number; possible: number; bytes: number; skipped: Skipped[] }
+export type Checked = { files: number; likely: number; possible: number; parts: number; bytes: number; skipped: Skipped[] }
 export type Done = { files: number; skipped: Skipped[]; cancelled: boolean }
-export type Quarantined = { id: number; path: string; kept: string | null; size: number }
+export type Quarantined = {
+  id: number
+  path: string
+  kept: string | null
+  damage: 'empty' | 'no_sound' | 'part_of_song' | null
+  size: number
+}
 
 function withProgress<T>(command: string, show: (progress: Progress) => void): Promise<T> {
   const progress = new Channel<Progress>()
@@ -55,7 +62,7 @@ export const api = {
   scan: (show: (progress: Progress) => void) => withProgress<Results | null>('scan', show),
   results: () => invoke<Results | null>('results'),
   check: (ids: number[]) => invoke<Checked>('check', { ids }),
-  checkEmpty: () => invoke<Checked>('check_empty'),
+  checkBroken: (ids: number[]) => invoke<Checked>('check_broken', { ids }),
   clean: (show: (progress: Progress) => void) => withProgress<Done>('clean', show),
   quarantine: () => invoke<Quarantined[]>('quarantine'),
   restore: (ids: number[]) => invoke<Done>('restore', { ids }),
