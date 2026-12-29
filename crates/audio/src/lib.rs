@@ -1,4 +1,7 @@
-//! MP3 features. For now: a hash of the audio data that ignores tags.
+//! MP3 features: a hash of the audio data, fingerprints, and their comparison.
+
+mod compare;
+mod fingerprint;
 
 use std::fmt;
 use std::fs::File;
@@ -8,6 +11,9 @@ use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatReader;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::default::formats::MpaReader;
+
+pub use compare::{Comparison, MAX_WINDOW_ERROR, compare};
+pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint};
 
 #[derive(Debug)]
 pub enum AudioError {
@@ -38,14 +44,7 @@ impl From<io::Error> for AudioError {
 /// Equal hashes mean that every complete audio frame is the same, in the same order.
 pub fn audio_hash(file: &File) -> Result<[u8; 32], AudioError> {
     let (start, end) = audio_range(file)?;
-    let window = Window {
-        file,
-        start,
-        len: end - start,
-        pos: 0,
-    };
-    let stream = MediaSourceStream::new(Box::new(window), Default::default());
-    let mut reader = MpaReader::try_new(stream, Default::default()).map_err(convert)?;
+    let mut reader = frames_between(file, start, end)?;
 
     let mut hasher = blake3::Hasher::new();
     let mut frame_bytes = 0;
@@ -61,6 +60,23 @@ pub fn audio_hash(file: &File) -> Result<[u8; 32], AudioError> {
         return Err(AudioError::Invalid("no MP3 audio found"));
     }
     Ok(hasher.finalize().into())
+}
+
+/// Reads the MP3 frames of a file, without its tags.
+fn open_frames(file: &File) -> Result<MpaReader<'_>, AudioError> {
+    let (start, end) = audio_range(file)?;
+    frames_between(file, start, end)
+}
+
+fn frames_between(file: &File, start: u64, end: u64) -> Result<MpaReader<'_>, AudioError> {
+    let window = Window {
+        file,
+        start,
+        len: end - start,
+        pos: 0,
+    };
+    let stream = MediaSourceStream::new(Box::new(window), Default::default());
+    MpaReader::try_new(stream, Default::default()).map_err(convert)
 }
 
 fn convert(error: SymphoniaError) -> AudioError {

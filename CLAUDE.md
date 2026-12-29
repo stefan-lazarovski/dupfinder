@@ -100,7 +100,7 @@ cargo test --workspace
 
 - [x] 1. Test set
 - [x] 2. Read-only scanner: Identical and Same audio
-- [ ] 3. Fingerprint matching: Likely and Possible
+- [x] 3. Fingerprint matching: Likely and Possible
 - [ ] 4. Cleanup: quarantine, restore, undo log
 - [ ] 5. Desktop app and Windows installer (completes the MVP)
 

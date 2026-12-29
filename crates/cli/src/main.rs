@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dupfinder_core::{
-    Database, Group, Level, Options, Outcome, PhysicalFile, Progress, Report, display_path, scan,
+    AudioSet, Database, Group, Level, Options, Outcome, PhysicalFile, Problem, Progress, Report,
+    SoundMatch, display_path, scan,
 };
 use serde_json::{Value, json};
 
@@ -17,9 +18,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "Usage: dupfinder scan <folder>... [options]
 
-Finds MP3 files with the same contents or the same audio. Never changes your files.
+Finds duplicate MP3 files, also at other bitrates. Never changes your files.
 
 Options:
+  --fast       Skip Likely and Possible matches, which need every song to be decoded once
   --json       Print the result as JSON
   --rehash     Read every file again instead of reusing stored results
   --db FILE    Use another database file";
@@ -49,6 +51,7 @@ fn parse_args() -> Result<Args> {
         options: Options {
             folders: Vec::new(),
             rehash: false,
+            fast: false,
         },
         json: false,
         database: None,
@@ -58,6 +61,8 @@ fn parse_args() -> Result<Args> {
             parsed.json = true;
         } else if arg == "--rehash" {
             parsed.options.rehash = true;
+        } else if arg == "--fast" {
+            parsed.options.fast = true;
         } else if arg == "--db" {
             parsed.database = Some(args.next().ok_or(USAGE)?.into());
         } else if arg.as_encoded_bytes().starts_with(b"--") {
@@ -98,6 +103,12 @@ fn run() -> Result<ExitCode> {
             match progress {
                 Progress::Finding { files } => eprint!("\rFound {files} files"),
                 Progress::Hashing { done, total } => eprint!("\rChecked {done} of {total} files"),
+                Progress::Fingerprinting { done, total } => {
+                    eprint!("\rListened to {done} of {total} songs");
+                }
+                Progress::Comparing { done, total } => {
+                    eprint!("\rCompared {done} of {total} songs    ");
+                }
             }
         }
     };
@@ -132,21 +143,37 @@ fn to_text(report: &Report) -> String {
         out.push_str(&text);
         out.push('\n');
     };
+    if !report.groups.is_empty() {
+        line("In brackets: same number = same audio, same letter too = same contents.\n".into());
+    }
     for (number, group) in report.groups.iter().enumerate() {
         let level = group.level();
         let name = match level {
             Level::Identical => "Identical",
             Level::SameAudio => "Same audio",
+            Level::Likely => "Likely",
+            Level::Possible => "Possible",
         };
         line(format!("Group {}: {name} ({})", number + 1, level.reason()));
-        for (index, set) in group.sets.iter().enumerate() {
-            for file in &set.files {
-                // Files that share a letter have the same contents.
-                line(format!("  [{}] {}", set_label(index), describe(file)));
-                for name in &file.other_names {
-                    line(format!("      also named {}", display_path(name)));
+        for (audio_number, audio) in group.audio.iter().enumerate() {
+            for (set_number, set) in audio.sets.iter().enumerate() {
+                let label = format!("{}{}", audio_number + 1, letter(set_number));
+                for file in &set.files {
+                    line(format!("  [{label}] {}", describe(file)));
+                    for name in &file.other_names {
+                        line(format!("      also named {}", display_path(name)));
+                    }
                 }
             }
+        }
+        line(String::new());
+    }
+    if !report.possible.is_empty() {
+        line("Possible matches. Listen before deciding, they may be different versions:".into());
+        for found in &report.possible {
+            line(format!("  {}", display_path(&found.a)));
+            line(format!("  {}", display_path(&found.b)));
+            line(format!("      {}", found.reason));
         }
         line(String::new());
     }
@@ -161,13 +188,10 @@ fn to_text(report: &Report) -> String {
         line(String::new());
     }
     if !report.problems.is_empty() {
-        line("Not compared:".into());
+        line("Problems:".into());
         for problem in &report.problems {
-            line(format!(
-                "  {}: {}",
-                display_path(&problem.path),
-                problem.detail
-            ));
+            let path = display_path(&problem.path);
+            line(format!("  {path}: {}", problem.detail));
         }
         line(String::new());
     }
@@ -176,23 +200,24 @@ fn to_text(report: &Report) -> String {
         report.files, report.files_read,
     ));
     line(format!(
-        "{} groups with {} extra copies, {} files not compared",
+        "{} groups with {} extra files, {} possible matches, {} problems",
         report.groups.len(),
         report
             .groups
             .iter()
-            .map(|g| file_count(g) - 1)
+            .map(|group| group.files().count() - 1)
             .sum::<usize>(),
+        report.possible.len(),
         report.problems.len()
     ));
     out
 }
 
 /// A, B, ... Z, then numbers.
-fn set_label(index: usize) -> String {
+fn letter(index: usize) -> String {
     match u8::try_from(index) {
         Ok(n) if n < 26 => char::from(b'A' + n).to_string(),
-        _ => (index + 1).to_string(),
+        _ => format!("-{}", index + 1),
     }
 }
 
@@ -201,52 +226,58 @@ fn describe(file: &PhysicalFile) -> String {
     format!("{} ({megabytes:.1} MB)", display_path(&file.path))
 }
 
-fn file_count(group: &Group) -> usize {
-    group.sets.iter().map(|set| set.files.len()).sum()
+fn list<T>(items: &[T], convert: impl Fn(&T) -> Value) -> Value {
+    items.iter().map(convert).collect()
 }
 
 fn to_json(report: &Report) -> Value {
     let hex = |hash: &[u8]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let file = |file: &PhysicalFile| {
-        let names: Vec<_> = file.other_names.iter().map(|p| display_path(p)).collect();
-        json!({ "path": display_path(&file.path), "size": file.size, "other_names": names })
+        json!({
+            "path": display_path(&file.path),
+            "size": file.size,
+            "other_names": list(&file.other_names, |path| display_path(path).into()),
+        })
     };
-    let groups: Vec<_> = report
-        .groups
-        .iter()
-        .map(|group| {
-            let sets: Vec<_> = group
-                .sets
-                .iter()
-                .map(|set| {
-                    let files: Vec<_> = set.files.iter().map(file).collect();
-                    json!({ "file_hash": hex(&set.file_hash), "files": files })
-                })
-                .collect();
-            json!({
-                "level": group.level().as_str(),
-                "reason": group.level().reason(),
-                "audio_hash": hex(&group.audio_hash),
-                "identical_sets": sets,
-            })
+    let sound_match = |found: &SoundMatch| {
+        json!({
+            "a": display_path(&found.a),
+            "b": display_path(&found.b),
+            "level": found.level.as_str(),
+            "coverage": found.coverage,
+            "error": found.error,
+            "reason": found.reason,
         })
-        .collect();
-    let problems: Vec<_> = report
-        .problems
-        .iter()
-        .map(|problem| {
-            json!({
-                "path": display_path(&problem.path),
-                "kind": problem.kind.as_str(),
-                "detail": problem.detail,
-            })
+    };
+    let audio = |audio: &AudioSet| {
+        let sets = list(
+            &audio.sets,
+            |set| json!({ "file_hash": hex(&set.file_hash), "files": list(&set.files, file) }),
+        );
+        json!({ "audio_hash": hex(&audio.audio_hash), "identical_sets": sets })
+    };
+    let group = |group: &Group| {
+        json!({
+            "level": group.level().as_str(),
+            "reason": group.level().reason(),
+            "audio": list(&group.audio, audio),
+            "matches": list(&group.matches, sound_match),
         })
-        .collect();
+    };
+    let problem = |problem: &Problem| {
+        json!({
+            "path": display_path(&problem.path),
+            "kind": problem.kind.as_str(),
+            "detail": problem.detail,
+        })
+    };
     json!({
         "files": report.files,
         "files_read": report.files_read,
-        "groups": groups,
-        "hard_links": report.hard_links.iter().map(file).collect::<Vec<_>>(),
-        "problems": problems,
+        "songs_decoded": report.songs_decoded,
+        "groups": list(&report.groups, group),
+        "possible": list(&report.possible, sound_match),
+        "hard_links": list(&report.hard_links, file),
+        "problems": list(&report.problems, problem),
     })
 }

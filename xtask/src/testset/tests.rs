@@ -68,7 +68,7 @@ fn full_plan_covers_every_case() {
         "untagged",
         "id3v1",
         "ape",
-        "cover",
+        "artwork",
         "320",
         "192",
         "128",

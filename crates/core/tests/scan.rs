@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use dupfinder_core::{Database, Error, Level, Options, Outcome, ProblemKind, Progress, Report};
 use xtask::synth::{Pcm, Rng};
-use xtask::testset::{self, Config};
+use xtask::testset::{self, Config, Manifest};
 
 struct TempDir(PathBuf);
 
@@ -39,7 +39,11 @@ impl TempDir {
     }
 
     fn scan_with(&self, folders: Vec<PathBuf>, rehash: bool) -> Report {
-        let options = Options { folders, rehash };
+        let options = Options {
+            folders,
+            rehash,
+            fast: false,
+        };
         let never = AtomicBool::new(false);
         match dupfinder_core::scan(&mut self.database(), &options, &never, &|_| {}).unwrap() {
             Outcome::Completed(report) => report,
@@ -58,10 +62,12 @@ impl Drop for TempDir {
     }
 }
 
-/// One second of noise. Every seed gives different audio.
+/// Four seconds of noise, enough for a fingerprint. Every seed gives different audio.
 fn mp3(seed: u64) -> Vec<u8> {
     let mut rng = Rng::new(seed, 0);
-    let left: Vec<f32> = (0..44_100).map(|_| rng.between(-0.5, 0.5) as f32).collect();
+    let left: Vec<f32> = (0..4 * 44_100)
+        .map(|_| rng.between(-0.5, 0.5) as f32)
+        .collect();
     let pcm = Pcm {
         rate: 44_100,
         right: left.clone(),
@@ -75,25 +81,39 @@ fn with_id3v1(mp3: &[u8]) -> Vec<u8> {
     [mp3, b"TAG", &[b'x'; 125]].concat()
 }
 
-/// Every pair in the report, hard links included, with its level.
+/// Every reported pair of files with its level.
 fn pairs(report: &Report) -> HashMap<(PathBuf, PathBuf), Level> {
     let mut pairs = HashMap::new();
+    let mut add = |a: &PathBuf, b: &PathBuf, level| {
+        let key = if a < b { (a, b) } else { (b, a) };
+        pairs.insert((key.0.clone(), key.1.clone()), level);
+    };
+    // The first file of each audio set stands for all of them in a match.
+    let mut same_audio: HashMap<&PathBuf, Vec<&PathBuf>> = HashMap::new();
     for group in &report.groups {
         let mut files = Vec::new();
-        for (set_index, set) in group.sets.iter().enumerate() {
-            for file in &set.files {
-                files.push((set_index, file.path.clone()));
+        for (audio_index, audio) in group.audio.iter().enumerate() {
+            let paths: Vec<_> = audio.files().map(|file| &file.path).collect();
+            same_audio.insert(paths[0], paths);
+            for (set_index, set) in audio.sets.iter().enumerate() {
+                files.extend(set.files.iter().map(|f| (audio_index, set_index, &f.path)));
             }
         }
-        for (i, (set_a, a)) in files.iter().enumerate() {
-            for (set_b, b) in &files[i + 1..] {
-                let level = if set_a == set_b {
-                    Level::Identical
-                } else {
-                    Level::SameAudio
+        for (i, a) in files.iter().enumerate() {
+            for b in &files[i + 1..] {
+                let level = match (a.0 == b.0, a.1 == b.1) {
+                    (true, true) => Level::Identical,
+                    (true, false) => Level::SameAudio,
+                    _ => Level::Likely,
                 };
-                let key = if a < b { (a, b) } else { (b, a) };
-                pairs.insert((key.0.clone(), key.1.clone()), level);
+                add(a.2, b.2, level);
+            }
+        }
+    }
+    for found in &report.possible {
+        for a in same_audio.get(&found.a).unwrap_or(&vec![&found.a]) {
+            for b in same_audio.get(&found.b).unwrap_or(&vec![&found.b]) {
+                add(a, b, found.level);
             }
         }
     }
@@ -119,6 +139,61 @@ fn snapshot(folder: &Path) -> Snapshot {
     files
 }
 
+/// No pair may be stronger than its label, and enough of the required ones must be found.
+fn check_labels(
+    manifest: &Manifest,
+    found: &HashMap<(PathBuf, PathBuf), Level>,
+    full: impl Fn(&str) -> PathBuf,
+) {
+    let mut labels = HashMap::new();
+    // Required pairs, and how many of them were found at the right level.
+    let mut recall: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for pair in &manifest.pairs {
+        // `song.txt` is an MP3 with the wrong extension, which a scan does not look at.
+        if pair.a.ends_with(".txt") || pair.b.ends_with(".txt") {
+            continue;
+        }
+        let label = match pair.expected {
+            testset::Level::Identical => Level::Identical,
+            testset::Level::SameAudio => Level::SameAudio,
+            testset::Level::Likely => Level::Likely,
+            testset::Level::Possible => Level::Possible,
+            testset::Level::None => continue,
+        };
+        let (a, b) = (full(&pair.a), full(&pair.b));
+        let key = if a < b { (a, b) } else { (b, a) };
+        if pair.required {
+            let name = match label {
+                Level::Possible if pair.reason.contains("radio-edit") => "radio edit",
+                Level::Possible => "extended",
+                level => level.as_str(),
+            };
+            let counts = recall.entry(name.to_owned()).or_default();
+            counts.0 += 1;
+            counts.1 += usize::from(found.get(&key) == Some(&label));
+        }
+        labels.insert(key, label);
+    }
+    for (pair, level) in found {
+        let label = labels.get(pair);
+        assert!(
+            label.is_some_and(|label| level >= label),
+            "{pair:?} is {level:?}, but its label is {label:?}"
+        );
+    }
+    println!("required and found: {recall:?}");
+    assert_eq!(recall.len(), 5);
+    for (name, (required, found)) in recall {
+        let minimum = match name.as_str() {
+            "likely" => 0.98,
+            "radio edit" | "extended" => 0.9,
+            _ => 1.0,
+        };
+        let share = found as f32 / required as f32;
+        assert!(share >= minimum, "{name}: only {found} of {required}");
+    }
+}
+
 fn check_test_set(config: Config) {
     let dir = TempDir::new();
     let manifest = testset::generate(&dir.music(), config).unwrap();
@@ -133,22 +208,7 @@ fn check_test_set(config: Config) {
         "the scan changed something"
     );
 
-    // `song.txt` is an MP3 with the wrong extension, which a scan does not look at.
-    let mut expected = HashMap::new();
-    for pair in &manifest.pairs {
-        let level = match pair.expected {
-            testset::Level::Identical => Level::Identical,
-            testset::Level::SameAudio => Level::SameAudio,
-            _ => continue,
-        };
-        if pair.a.ends_with(".txt") || pair.b.ends_with(".txt") {
-            continue;
-        }
-        let (a, b) = (full(&pair.a), full(&pair.b));
-        expected.insert(if a < b { (a, b) } else { (b, a) }, level);
-    }
-    assert!(!expected.is_empty());
-    assert!(pairs(&report) == expected);
+    check_labels(&manifest, &pairs(&report), full);
 
     let problems: Vec<_> = report
         .problems
@@ -162,25 +222,32 @@ fn check_test_set(config: Config) {
     assert_eq!(problems, wanted);
 
     let again = dir.scan();
-    assert_eq!(again.files_read, 0);
+    assert_eq!((again.files_read, again.songs_decoded), (0, 0));
+    assert_eq!(again.possible, report.possible);
     assert_eq!(again.groups, report.groups);
     assert_eq!(again.problems, report.problems);
 }
 
 #[test]
-fn finds_exactly_the_labelled_pairs() {
+fn matches_follow_the_labels() {
     check_test_set(Config {
         seed: 1,
         songs: 2,
         detailed: 2,
-        target_secs: 0.0,
+        target_secs: 45.0,
     });
 }
 
 #[test]
-#[ignore = "slow: generates and scans the full test set"]
-fn finds_exactly_the_labelled_pairs_in_the_full_set() {
-    check_test_set(Config::full(1));
+#[ignore = "slow: generates and scans a full test set"]
+fn matches_are_right_on_unseen_seed_6() {
+    check_test_set(Config::full(6));
+}
+
+#[test]
+#[ignore = "slow: generates and scans a full test set"]
+fn matches_are_right_on_unseen_seed_7() {
+    check_test_set(Config::full(7));
 }
 
 #[test]
@@ -248,7 +315,7 @@ fn hard_links_are_not_duplicates() {
     let c = dir.write("c.mp3", &mp3(1));
     let report = dir.scan();
     assert!(report.hard_links.is_empty());
-    let files = &report.groups[0].sets[0].files;
+    let files = &report.groups[0].audio[0].sets[0].files;
     assert_eq!((files.len(), &files[0].path, &files[1].path), (2, &a, &c));
     assert_eq!(files[0].other_names, [b]);
 }
@@ -268,6 +335,7 @@ fn cancelling_keeps_finished_work() {
     let options = Options {
         folders: vec![dir.music()],
         rehash: false,
+        fast: false,
     };
     let outcome = dupfinder_core::scan(&mut dir.database(), &options, &cancel, &stop_early);
     assert!(matches!(outcome, Ok(Outcome::Cancelled)));
@@ -286,6 +354,7 @@ fn bad_folders_and_newer_databases_are_errors() {
     let options = Options {
         folders: vec![dir.music(), dir.music().join("missing")],
         rehash: false,
+        fast: false,
     };
     let never = AtomicBool::new(false);
     let result = dupfinder_core::scan(&mut dir.database(), &options, &never, &|_| {});
@@ -320,7 +389,7 @@ mod windows {
         for files_read in [2, 0] {
             let report = dir.scan();
             assert_eq!(report.files_read, files_read);
-            let files = &report.groups[0].sets[0].files;
+            let files = &report.groups[0].audio[0].sets[0].files;
             let found: HashSet<_> = files.iter().map(|file| file.path.clone()).collect();
             assert_eq!(found, HashSet::from(paths.clone()));
         }
@@ -370,4 +439,110 @@ mod windows {
         assert_eq!(report.problems[0].path, b);
         assert_eq!(report.problems[0].kind, ProblemKind::Unreadable);
     }
+}
+
+#[test]
+fn fast_scans_decode_nothing_and_full_scans_catch_up() {
+    let dir = TempDir::new();
+    dir.write("a.mp3", &mp3(1));
+    dir.write("b.mp3", &with_id3v1(&mp3(1)));
+    let options = Options {
+        folders: vec![dir.music()],
+        rehash: false,
+        fast: true,
+    };
+    let never = AtomicBool::new(false);
+    let outcome = dupfinder_core::scan(&mut dir.database(), &options, &never, &|_| {});
+    let Ok(Outcome::Completed(report)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!((report.files_read, report.songs_decoded), (2, 0));
+    assert_eq!(report.groups[0].level(), Level::SameAudio);
+    // Files with the same audio are only decoded once.
+    let report = dir.scan();
+    assert_eq!((report.files_read, report.songs_decoded), (0, 1));
+}
+
+#[test]
+fn cancelling_keeps_finished_fingerprints() {
+    let dir = TempDir::new();
+    for n in 0..40 {
+        dir.write(&format!("{n}.mp3"), &mp3(n));
+    }
+    let options = Options {
+        folders: vec![dir.music()],
+        rehash: false,
+        fast: false,
+    };
+    let run = |stop_at: fn(Progress) -> bool| {
+        let cancel = AtomicBool::new(false);
+        let progress = |progress| {
+            if stop_at(progress) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        dupfinder_core::scan(&mut dir.database(), &options, &cancel, &progress).unwrap()
+    };
+    let outcome = run(|p| matches!(p, Progress::Fingerprinting { done: 5.., .. }));
+    assert!(matches!(outcome, Outcome::Cancelled));
+    let outcome = run(|p| matches!(p, Progress::Comparing { .. }));
+    assert!(matches!(outcome, Outcome::Cancelled));
+    let report = dir.scan();
+    assert_eq!((report.files_read, report.songs_decoded), (0, 0));
+}
+
+#[test]
+fn an_old_database_keeps_its_hashes() {
+    let dir = TempDir::new();
+    let a = dir.write("a.mp3", &mp3(1));
+    dir.write("b.mp3", &mp3(1));
+    dir.scan();
+    // Take the database back to version 1.
+    let path = dir.0.join("data/library.db");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP TABLE fingerprints; DROP TABLE matches; ALTER TABLE files DROP COLUMN title;
+         ALTER TABLE groups ADD COLUMN audio_hash BLOB; PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(old);
+    let report = dir.scan();
+    assert_eq!((report.files_read, report.songs_decoded), (0, 1));
+    assert_eq!(report.groups[0].audio[0].sets[0].files[0].path, a);
+}
+
+#[test]
+#[ignore = "slow: 20,000 simulated songs"]
+fn comparing_20_000_songs_takes_under_a_minute() {
+    let mut rng = Rng::new(1, 0);
+    let mut songs: Vec<Vec<u32>> = Vec::new();
+    for n in 0..20_000 {
+        let mut song = Vec::new();
+        if n % 10 == 9 {
+            // A worse copy of the song before it: one bit differs in most items.
+            song.extend(songs[n - 1].iter().map(|item| item ^ (1 << rng.below(32))));
+        } else {
+            // Neighbouring items are similar, as in real fingerprints. Any two songs share about
+            // 7 values by chance, as measured on 98 real songs.
+            let mut item = rng.bits() as u32;
+            for _ in 0..1900 {
+                item ^= (rng.bits() & rng.bits() & rng.bits()) as u32;
+                let common = rng.chance(0.195);
+                let shared = (rng.below(20_000) as u32 + 1).wrapping_mul(0x9E37_79B0);
+                song.push(if common { shared } else { item });
+            }
+        }
+        songs.push(song);
+    }
+    let slices: Vec<&[u32]> = songs.iter().map(Vec::as_slice).collect();
+    let started = std::time::Instant::now();
+    let never = AtomicBool::new(false);
+    let matches = dupfinder_core::matching::find_matches(&slices, &never, &|| {});
+    let seconds = started.elapsed().as_secs_f32();
+    println!("{seconds:.1} s, {} matches", matches.len());
+    assert_eq!(matches.len(), 2000);
+    for found in &matches {
+        assert_eq!(found.level(), Some(Level::Likely), "{found:?}");
+    }
+    assert!(seconds < 60.0);
 }

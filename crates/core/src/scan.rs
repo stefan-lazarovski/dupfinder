@@ -1,5 +1,6 @@
-//! Runs a scan: find files, hash new and changed ones, then group them.
+//! Runs a scan: find files, hash and fingerprint new and changed ones, then group them.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,29 +9,35 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
 
-use dupfinder_audio::{AudioError, audio_hash};
+use dupfinder_audio::{AudioError, audio_hash, fingerprint};
+use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::database::{Entry, Stamp};
+use crate::database::{Entry, Fingerprint, Stamp};
 use crate::discover::discover;
-use crate::group::{self, Group, HashedFile, PhysicalFile};
-use crate::{Database, Error, Problem, ProblemKind};
+use crate::group::{self, AudioSet, Group, Hash, HashedFile, PhysicalFile, SoundMatch};
+use crate::matching::{Match, find_matches};
+use crate::{Database, Error, Problem, ProblemKind, clues};
 
 /// More readers than this slow hard disks down without helping SSDs much.
 const MAX_THREADS: usize = 8;
-/// Hashes are saved in batches, so an interrupted scan loses little work.
+/// Results are saved in batches, so an interrupted scan loses little work.
 const BATCH: usize = 100;
 
 pub struct Options {
     pub folders: Vec<PathBuf>,
     /// Read every file again instead of trusting its size and modified time.
     pub rehash: bool,
+    /// Skip fingerprints, and with them Likely and Possible matches.
+    pub fast: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Progress {
     Finding { files: usize },
     Hashing { done: usize, total: usize },
+    Fingerprinting { done: usize, total: usize },
+    Comparing { done: usize, total: usize },
 }
 
 #[derive(Debug)]
@@ -39,8 +46,12 @@ pub struct Report {
     pub files: usize,
     /// How many of them were read. The rest had stored hashes.
     pub files_read: usize,
+    /// How many songs were decoded. The rest had stored fingerprints.
+    pub songs_decoded: usize,
     pub groups: Vec<Group>,
-    /// Files with several names (hard links) and no real duplicate.
+    /// Pairs that may be versions of the same song.
+    pub possible: Vec<SoundMatch>,
+    /// Files with several names (hard links) and no duplicate.
     pub hard_links: Vec<PhysicalFile>,
     pub problems: Vec<Problem>,
 }
@@ -48,14 +59,14 @@ pub struct Report {
 #[derive(Debug)]
 pub enum Outcome {
     Completed(Report),
-    /// Hashes finished so far are kept for the next scan.
+    /// Hashes and fingerprints finished so far are kept for the next scan.
     Cancelled,
 }
 
-struct Checked {
-    path: PathBuf,
-    entry: Entry,
-    is_new: bool,
+struct Scan<'a> {
+    pool: ThreadPool,
+    cancel: &'a AtomicBool,
+    progress: &'a (dyn Fn(Progress) + Sync),
 }
 
 /// Scans the folders without changing anything in them.
@@ -65,93 +76,319 @@ pub fn scan(
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<Outcome, Error> {
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let scan = Scan {
+        pool: rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.min(MAX_THREADS))
+            .build()
+            .map_err(Error::Threads)?,
+        cancel,
+        progress,
+    };
     let found = discover(&options.folders, cancel, progress)?;
     let mut problems = found.problems;
-    let known = database.entries()?;
-    let threads = std::thread::available_parallelism().map_or(4, usize::from);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.min(MAX_THREADS))
-        .build()
-        .map_err(Error::Threads)?;
+    let (entries, files_read) =
+        scan.hash_files(database, &found.files, options.rehash, &mut problems)?;
 
-    let mut files_read = 0;
-    let total = found.files.len();
-    let done = AtomicUsize::new(0);
-    // Set if the database fails, so the workers do not carry on for nothing.
-    let stop = AtomicBool::new(false);
-    let (sender, receiver) = mpsc::channel();
-
-    let check_all = || {
-        found
-            .files
-            .par_iter()
-            .for_each_with(sender, |sender, path| {
-                if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let stored = known.get(path).filter(|_| !options.rehash);
-                // Sending only fails after a database error, which is reported below.
-                let _ = sender.send(check(path, stored));
-                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress(Progress::Hashing { done, total });
-            });
-    };
-    let receive_all = || -> Result<Vec<HashedFile>, Error> {
-        let mut hashed = Vec::new();
-        let mut unsaved = Vec::new();
-        for result in receiver {
-            match result {
-                Ok(checked) => {
-                    if checked.is_new {
-                        unsaved.push((checked.path.clone(), checked.entry.clone()));
-                    }
-                    if unsaved.len() >= BATCH {
-                        database.save_entries(&unsaved)?;
-                        unsaved.clear();
-                    }
-                    files_read += usize::from(checked.is_new);
-                    match checked.entry.audio {
-                        Ok(audio_hash) => hashed.push(HashedFile {
-                            path: checked.path,
-                            size: checked.entry.stamp.size,
-                            file_hash: checked.entry.file_hash,
-                            audio_hash,
-                        }),
-                        Err(reason) => {
-                            let kind = ProblemKind::Invalid;
-                            problems.push(Problem::new(checked.path, kind, reason));
-                        }
-                    }
-                }
-                Err(problem) => problems.push(problem),
-            }
-        }
-        database.save_entries(&unsaved)?;
-        Ok(hashed)
-    };
-
-    let hashed = std::thread::scope(|scope| {
-        scope.spawn(|| pool.install(check_all));
-        let hashed = receive_all();
-        stop.store(true, Ordering::Relaxed);
-        hashed
-    })?;
+    let hashed = entries.iter().filter_map(|(path, entry)| {
+        let audio_hash = *entry.audio.as_ref().ok()?;
+        Some(HashedFile {
+            path: path.clone(),
+            size: entry.stamp.size,
+            file_hash: entry.file_hash,
+            audio_hash,
+        })
+    });
+    let sets = group::audio_sets(hashed.collect(), &mut problems);
+    let mut songs_decoded = 0;
+    let mut clues = vec![BTreeSet::new(); sets.len()];
+    let mut matches = Vec::new();
+    if !options.fast {
+        let songs = scan.fingerprint_songs(database, &sets, &entries, &mut problems)?;
+        songs_decoded = songs.decoded;
+        matches = scan.compare_songs(&sets, &songs.fingerprints);
+        clues = version_clues(&sets, &songs.titles);
+    }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Cancelled);
     }
 
-    let grouped = group::group(hashed);
-    problems.extend(grouped.problems);
+    let grouped = group::group(sets, &clues, &matches);
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let report = Report {
-        files: total,
+        files: found.files.len(),
         files_read,
+        songs_decoded,
         groups: grouped.groups,
+        possible: grouped.possible,
         hard_links: grouped.hard_links,
         problems,
     };
     database.save_report(&report)?;
     Ok(Outcome::Completed(report))
+}
+
+/// What the fingerprinting stage finds out about one audio set.
+#[derive(Default)]
+struct SongResult {
+    titles: Vec<(PathBuf, String)>,
+    fingerprint: Option<(Hash, Fingerprint)>,
+    problems: Vec<Problem>,
+}
+
+struct Songs {
+    fingerprints: HashMap<Hash, Fingerprint>,
+    titles: HashMap<PathBuf, String>,
+    decoded: usize,
+}
+
+impl Scan<'_> {
+    /// Works on all items in parallel, and handles the results on this thread, one by one.
+    /// Stops early when cancelled or when handling fails.
+    fn run<T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        step: fn(usize, usize) -> Progress,
+        work: impl Fn(&T) -> R + Sync,
+        mut handle: impl FnMut(R) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let done = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel();
+        let work_all = || {
+            items.par_iter().for_each_with(sender, |sender, item| {
+                if self.cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Sending only fails after an error in `handle`, which is returned below.
+                let _ = sender.send(work(item));
+                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                (self.progress)(step(done, items.len()));
+            });
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.pool.install(work_all));
+            let result = receiver.into_iter().try_for_each(&mut handle);
+            stop.store(true, Ordering::Relaxed);
+            result
+        })
+    }
+
+    /// Returns the hashes of all readable files, and how many files had to be read.
+    fn hash_files(
+        &self,
+        database: &mut Database,
+        files: &[PathBuf],
+        rehash: bool,
+        problems: &mut Vec<Problem>,
+    ) -> Result<(HashMap<PathBuf, Entry>, usize), Error> {
+        let known = database.entries()?;
+        let mut entries = HashMap::new();
+        let mut unsaved = Vec::new();
+        let mut files_read = 0;
+        self.run(
+            files,
+            |done, total| Progress::Hashing { done, total },
+            |path| check(path, known.get(path).filter(|_| !rehash)),
+            |result| {
+                let checked = match result {
+                    Ok(checked) => checked,
+                    Err(problem) => {
+                        problems.push(problem);
+                        return Ok(());
+                    }
+                };
+                if checked.is_new {
+                    files_read += 1;
+                    unsaved.push((checked.path.clone(), checked.entry.clone()));
+                    if unsaved.len() >= BATCH {
+                        database.save_entries(&unsaved)?;
+                        unsaved.clear();
+                    }
+                }
+                if let Err(reason) = &checked.entry.audio {
+                    problems.push(Problem::new(&checked.path, ProblemKind::Invalid, reason));
+                }
+                entries.insert(checked.path, checked.entry);
+                Ok(())
+            },
+        )?;
+        database.save_entries(&unsaved)?;
+        Ok((entries, files_read))
+    }
+
+    /// Gets a fingerprint for every set, and a title for every file.
+    fn fingerprint_songs(
+        &self,
+        database: &mut Database,
+        sets: &[AudioSet],
+        entries: &HashMap<PathBuf, Entry>,
+        problems: &mut Vec<Problem>,
+    ) -> Result<Songs, Error> {
+        let wanted: HashSet<Hash> = sets.iter().map(|set| set.audio_hash).collect();
+        let stored = database.fingerprints(&wanted)?;
+        let known_title = |file: &PhysicalFile| entries.get(&file.path)?.title.clone();
+        let mut songs = Songs {
+            titles: sets
+                .iter()
+                .flat_map(AudioSet::files)
+                .filter_map(|file| Some((file.path.clone(), known_title(file)?)))
+                .collect(),
+            fingerprints: HashMap::new(),
+            decoded: 0,
+        };
+        let missing: Vec<&AudioSet> = sets
+            .iter()
+            .filter(|set| {
+                !stored.contains_key(&set.audio_hash)
+                    || set.files().any(|file| known_title(file).is_none())
+            })
+            .collect();
+
+        let (mut unsaved_titles, mut unsaved_prints) = (Vec::new(), Vec::new());
+        self.run(
+            &missing,
+            |done, total| Progress::Fingerprinting { done, total },
+            |set| listen(set, entries, !stored.contains_key(&set.audio_hash)),
+            |result| {
+                problems.extend(result.problems);
+                songs.titles.extend(result.titles.iter().cloned());
+                unsaved_titles.extend(result.titles);
+                if let Some((hash, fingerprint)) = result.fingerprint {
+                    songs.decoded += 1;
+                    unsaved_prints.push((hash, fingerprint.clone()));
+                    songs.fingerprints.insert(hash, fingerprint);
+                }
+                if unsaved_titles.len() + unsaved_prints.len() >= BATCH {
+                    database.save_titles(&unsaved_titles)?;
+                    database.save_fingerprints(&unsaved_prints)?;
+                    unsaved_titles.clear();
+                    unsaved_prints.clear();
+                }
+                Ok(())
+            },
+        )?;
+        database.save_titles(&unsaved_titles)?;
+        database.save_fingerprints(&unsaved_prints)?;
+        songs.fingerprints.extend(stored);
+
+        for set in sets {
+            if let Some(Err(reason)) = songs.fingerprints.get(&set.audio_hash) {
+                let detail = format!("{reason}, so only exact copies were searched");
+                let path = &set.first().path;
+                problems.push(Problem::new(path, ProblemKind::Undecodable, detail));
+            }
+        }
+        Ok(songs)
+    }
+
+    /// Returns matches between positions in `sets`.
+    fn compare_songs(
+        &self,
+        sets: &[AudioSet],
+        fingerprints: &HashMap<Hash, Fingerprint>,
+    ) -> Vec<Match> {
+        let mut positions = Vec::new();
+        let mut items: Vec<&[u32]> = Vec::new();
+        for (position, set) in sets.iter().enumerate() {
+            if let Some(Ok(fingerprint)) = fingerprints.get(&set.audio_hash) {
+                positions.push(position);
+                items.push(fingerprint);
+            }
+        }
+        let done = AtomicUsize::new(0);
+        let total = items.len();
+        let song_done = || {
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            (self.progress)(Progress::Comparing { done, total });
+        };
+        let mut matches = self
+            .pool
+            .install(|| find_matches(&items, self.cancel, &song_done));
+        for found in &mut matches {
+            found.a = positions[found.a];
+            found.b = positions[found.b];
+        }
+        matches
+    }
+}
+
+/// Collects the version clues in all names and titles of each set.
+fn version_clues(
+    sets: &[AudioSet],
+    titles: &HashMap<PathBuf, String>,
+) -> Vec<BTreeSet<&'static str>> {
+    let clues_of = |set: &AudioSet| {
+        let mut found = BTreeSet::new();
+        for file in set.files() {
+            for path in std::iter::once(&file.path).chain(&file.other_names) {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                found.extend(clues::find(&name));
+            }
+            if let Some(title) = titles.get(&file.path) {
+                found.extend(clues::find(title));
+            }
+        }
+        found
+    };
+    sets.iter().map(clues_of).collect()
+}
+
+/// Reads the missing titles in a set, and calculates its fingerprint if needed.
+fn listen(set: &AudioSet, entries: &HashMap<PathBuf, Entry>, decode: bool) -> SongResult {
+    let mut result = SongResult::default();
+    let first = &set.first().path;
+    for file in set.files() {
+        let path = &file.path;
+        let Some(entry) = entries.get(path) else {
+            continue;
+        };
+        let decode = decode && path == first;
+        if entry.title.is_some() && !decode {
+            continue;
+        }
+        let read = || -> io::Result<_> {
+            let open = File::open(path)?;
+            let title = clues::read_title(&open);
+            let print = decode.then(|| catch_unwind(AssertUnwindSafe(|| fingerprint(&open))));
+            // The results must belong to the file that was hashed.
+            Ok((title, print, stamp(&open.metadata()?)? == entry.stamp))
+        };
+        let (title, print) = match read() {
+            Ok((title, print, true)) => (title, print),
+            Ok((_, _, false)) => {
+                let detail = "the file changed during the scan";
+                let problem = Problem::new(path, ProblemKind::Changed, detail);
+                result.problems.push(problem);
+                continue;
+            }
+            Err(e) => {
+                let problem = Problem::new(path, ProblemKind::Unreadable, e);
+                result.problems.push(problem);
+                continue;
+            }
+        };
+        result.titles.push((path.clone(), title));
+        let fingerprint = match print {
+            None => continue,
+            Some(Ok(Ok(items))) => Ok(items),
+            Some(Ok(Err(AudioError::Io(e)))) => {
+                let problem = Problem::new(path, ProblemKind::Unreadable, e);
+                result.problems.push(problem);
+                continue;
+            }
+            Some(Ok(Err(e @ AudioError::Invalid(_)))) => Err(e.to_string()),
+            Some(Err(_)) => Err("the MP3 decoder failed on this file".to_owned()),
+        };
+        result.fingerprint = Some((set.audio_hash, fingerprint));
+    }
+    result
+}
+
+struct Checked {
+    path: PathBuf,
+    entry: Entry,
+    is_new: bool,
 }
 
 /// Gets a file's hashes, reading it only if needed.
@@ -191,6 +428,7 @@ fn check(path: &Path, stored: Option<&Entry>) -> Result<Checked, Problem> {
         stamp: before,
         file_hash,
         audio,
+        title: None,
     };
     Ok(checked(entry, true))
 }

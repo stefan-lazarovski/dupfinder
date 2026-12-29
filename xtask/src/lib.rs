@@ -4,6 +4,7 @@ pub mod mp3;
 pub mod synth;
 pub mod tags;
 pub mod testset;
+pub mod tune;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

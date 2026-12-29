@@ -260,7 +260,8 @@ fn same_song_pair(a: &PlannedFile, b: &PlannedFile) -> Pair {
     // Levels are relative to the reference file, so the weaker of the two applies.
     let expected = a.level.max(b.level);
     let both_other_versions = a.level == Level::Possible && b.level == Level::Possible;
-    let optional = |file: &PlannedFile| file.bad || file.variant == "remix";
+    // A new performance or arrangement may differ too much to be found.
+    let optional = |file: &PlannedFile| file.bad || ["live", "remix"].contains(&file.variant);
     Pair {
         a: a.path.clone(),
         b: b.path.clone(),
@@ -381,7 +382,7 @@ fn song_files(
                 },
             ),
             (
-                "cover",
+                "artwork",
                 Tagging {
                     id3v1: true,
                     cover: true,

@@ -1,8 +1,10 @@
 //! Finds duplicate MP3s. Nothing in here changes a scanned file.
 
+mod clues;
 mod database;
 mod discover;
 mod group;
+pub mod matching;
 mod scan;
 
 use std::fmt;
@@ -10,7 +12,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use database::Database;
-pub use group::{Group, IdenticalSet, Level, PhysicalFile};
+pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
 pub use scan::{Options, Outcome, Progress, Report, scan};
 
 #[derive(Debug)]
@@ -44,7 +46,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-/// Why a file was left out of the matching.
+/// Why a file was left out of the matching, or out of part of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProblemKind {
     Empty,
@@ -53,6 +55,8 @@ pub enum ProblemKind {
     Unreadable,
     /// Changed while it was being read.
     Changed,
+    /// The audio cannot be decoded, so only exact copies can be found.
+    Undecodable,
     /// Only stored in the cloud. Reading it would download it.
     OnlineOnly,
 }
@@ -64,6 +68,7 @@ impl ProblemKind {
             Self::Invalid => "invalid",
             Self::Unreadable => "unreadable",
             Self::Changed => "changed",
+            Self::Undecodable => "undecodable",
             Self::OnlineOnly => "online_only",
         }
     }
