@@ -64,6 +64,8 @@ pub struct Plan {
     pub moves: Vec<PlannedMove>,
     pub skipped: Vec<Skipped>,
     pub suggestions: Vec<Suggestion>,
+    /// All files of the last scan's groups that are still there and unchanged.
+    pub details: Vec<Details>,
 }
 
 /// The result of moving, restoring or deleting files.
@@ -82,22 +84,23 @@ struct Candidate {
 
 /// Plans a cleanup from the last scan, without changing anything.
 ///
-/// If `remove` is empty, this selects the extra Identical and Same audio files. Otherwise it
-/// selects just the files in `remove`, which can also be Likely matches.
-pub fn plan(database: &Database, remove: &[PathBuf]) -> Result<Plan, Error> {
+/// `None` selects the extra Identical and Same audio files. Otherwise this selects just the files
+/// in `remove`, which can also be Likely matches.
+pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Error> {
     let mut plan = Plan::default();
     let mut groups: BTreeMap<i64, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates(database, &mut plan.skipped)? {
+        plan.details.push(candidate.details.clone());
         let group = groups.entry(candidate.file.group).or_default();
         group.push(candidate);
     }
 
-    if remove.is_empty() {
+    let Some(remove) = remove else {
         for group in groups.values() {
             select_extras(group, &mut plan);
         }
         return Ok(plan);
-    }
+    };
 
     let remove: HashSet<PathBuf> = remove.iter().map(|path| resolve(path)).collect();
     // Files left out earlier only matter here if the user asked for them.

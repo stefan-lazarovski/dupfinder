@@ -1,0 +1,383 @@
+//! The state behind the window.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
+
+use dupfinder_core::cleanup::{self, Changes, Plan, Skipped};
+use dupfinder_core::{Database, Level, Options, Outcome, Progress, Report, display_path, scan};
+use serde::Serialize;
+
+use crate::results::{self, Ids, Results};
+
+/// Errors are messages for the user.
+type Result<T> = std::result::Result<T, String>;
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+pub struct Session {
+    path: PathBuf,
+    /// Locked for as long as an operation runs, so there is only one at a time.
+    database: Mutex<Option<Database>>,
+    current: Mutex<Current>,
+    cancel: AtomicBool,
+}
+
+/// Only locked for a moment.
+#[derive(Default)]
+struct Current {
+    folders: Vec<PathBuf>,
+    ids: Ids,
+    report: Option<Report>,
+    /// The cleanup the user was asked to confirm.
+    plan: Option<Plan>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Start {
+    pub folders: Vec<String>,
+    pub protected: Vec<String>,
+    pub quarantined: usize,
+    /// Interrupted moves that cannot be settled yet.
+    pub warnings: Vec<SkippedRow>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProgressText {
+    pub text: String,
+    /// `total` is 0 while it is not known.
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SkippedRow {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Checked {
+    pub files: usize,
+    pub likely: usize,
+    pub bytes: u64,
+    pub skipped: Vec<SkippedRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Done {
+    pub files: usize,
+    pub skipped: Vec<SkippedRow>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuarantineRow {
+    pub id: i64,
+    pub path: String,
+    pub kept: String,
+    pub size: u64,
+}
+
+fn message(error: impl ToString) -> String {
+    error.to_string()
+}
+
+fn skipped_rows<'a>(skipped: impl IntoIterator<Item = &'a Skipped>) -> Vec<SkippedRow> {
+    let rows = skipped.into_iter().map(|skipped| SkippedRow {
+        path: display_path(&skipped.path),
+        reason: skipped.reason.clone(),
+    });
+    rows.collect()
+}
+
+impl Session {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            database: Mutex::default(),
+            current: Mutex::default(),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs one operation on the database.
+    fn run<T>(&self, action: impl FnOnce(&mut Database) -> Result<T>) -> Result<T> {
+        let mut database = match self.database.try_lock() {
+            Ok(database) => database,
+            Err(TryLockError::WouldBlock) => return Err("Please wait until this is done.".into()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err("Something went wrong. Please restart Dupfinder.".into());
+            }
+        };
+        self.cancel.store(false, Ordering::Relaxed);
+        action(database.as_mut().ok_or("The database is not open.")?)
+    }
+
+    /// Opens the database and settles interrupted moves. Can be tried again if it fails.
+    pub fn start(&self) -> Result<Start> {
+        {
+            let mut database = self.database.lock().map_err(message)?;
+            if database.is_none() {
+                *database = Some(Database::open(&self.path).map_err(message)?);
+            }
+        }
+        self.run(|database| {
+            let warnings = cleanup::recover(database).map_err(message)?;
+            let mut current = self.current();
+            if current.folders.is_empty() {
+                current.folders = database.scanned_folders().map_err(message)?;
+            }
+            Ok(Start {
+                folders: current
+                    .folders
+                    .iter()
+                    .map(|path| display_path(path))
+                    .collect(),
+                protected: protected(database)?,
+                quarantined: cleanup::quarantined(database).map_err(message)?.len(),
+                warnings: skipped_rows(&warnings),
+            })
+        })
+    }
+
+    /// Stops the operation that is running, after the file it is working on.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn add_folders(&self, folders: Vec<PathBuf>) -> Vec<String> {
+        let mut current = self.current();
+        for folder in folders {
+            // The full path, as a scan stores it.
+            let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+            if !current.folders.contains(&folder) {
+                current.folders.push(folder);
+            }
+        }
+        current
+            .folders
+            .iter()
+            .map(|path| display_path(path))
+            .collect()
+    }
+
+    pub fn remove_folder(&self, index: usize) -> Vec<String> {
+        let mut current = self.current();
+        if index < current.folders.len() {
+            current.folders.remove(index);
+        }
+        current
+            .folders
+            .iter()
+            .map(|path| display_path(path))
+            .collect()
+    }
+
+    /// Returns `None` if it was cancelled. The previous results stay valid then.
+    pub fn scan(&self, progress: &(dyn Fn(ProgressText) + Sync)) -> Result<Option<Results>> {
+        self.run(|database| {
+            let options = Options {
+                folders: self.current().folders.clone(),
+                rehash: false,
+                fast: false,
+            };
+            if options.folders.is_empty() {
+                return Err("Add a folder first.".into());
+            }
+            let throttle = Throttle::new(progress);
+            let show = |step: Progress| throttle.show(|| progress_text(step));
+            match scan(database, &options, &self.cancel, &show).map_err(message)? {
+                Outcome::Cancelled => Ok(None),
+                Outcome::Completed(report) => {
+                    let mut current = self.current();
+                    current.ids.for_report(&report);
+                    current.report = Some(report);
+                    current.plan = None;
+                    drop(current);
+                    progress(ProgressText {
+                        text: "Preparing the results".into(),
+                        done: 0,
+                        total: 0,
+                    });
+                    self.build(database)
+                }
+            }
+        })
+    }
+
+    /// The results of the last scan in this window, without files that are gone by now.
+    pub fn results(&self) -> Result<Option<Results>> {
+        self.run(|database| self.build(database))
+    }
+
+    fn build(&self, database: &Database) -> Result<Option<Results>> {
+        let plan = cleanup::plan(database, None).map_err(message)?;
+        let current = self.current();
+        let report = current.report.as_ref();
+        Ok(report.map(|report| results::build(report, &plan, &current.ids)))
+    }
+
+    /// A file of the current results.
+    pub fn file(&self, id: usize) -> Option<PathBuf> {
+        self.current().ids.path(id).cloned()
+    }
+
+    /// Checks which of the chosen files can be moved. `clean` then moves exactly those.
+    pub fn check(&self, ids: &[usize]) -> Result<Checked> {
+        self.run(|database| {
+            self.current().plan = None;
+            let paths: Option<Vec<PathBuf>> = ids.iter().map(|&id| self.file(id)).collect();
+            let paths = paths.ok_or("These results are out of date. Please scan again.")?;
+            let plan = cleanup::plan(database, Some(&paths)).map_err(message)?;
+            let likely = |planned: &&cleanup::PlannedMove| planned.level == Level::Likely;
+            let checked = Checked {
+                files: plan.moves.len(),
+                likely: plan.moves.iter().filter(likely).count(),
+                bytes: plan.moves.iter().map(|planned| planned.size).sum(),
+                skipped: skipped_rows(&plan.skipped),
+            };
+            self.current().plan = Some(plan);
+            Ok(checked)
+        })
+    }
+
+    /// Moves the files of the last `check` to quarantine.
+    pub fn clean(&self, progress: &(dyn Fn(ProgressText) + Sync)) -> Result<Done> {
+        self.run(|database| {
+            let plan = self.current().plan.take();
+            let plan = plan.ok_or("Choose the files to move first.")?;
+            let throttle = Throttle::new(progress);
+            let show = |done, total| {
+                throttle.show(|| ProgressText {
+                    text: format!("Moved {done} of {total} files"),
+                    done,
+                    total,
+                });
+            };
+            let changes = cleanup::apply(database, &plan, &self.cancel, &show).map_err(message)?;
+            let mut done = self.done(&changes);
+            done.skipped.extend(skipped_rows(&plan.skipped));
+            Ok(done)
+        })
+    }
+
+    fn done(&self, changes: &Changes) -> Done {
+        Done {
+            files: changes.done.len(),
+            skipped: skipped_rows(&changes.skipped),
+            cancelled: self.cancel.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn quarantine(&self) -> Result<Vec<QuarantineRow>> {
+        self.run(|database| {
+            let entries = cleanup::quarantined(database).map_err(message)?;
+            let rows = entries.iter().map(|entry| QuarantineRow {
+                id: entry.id,
+                path: display_path(&entry.original),
+                kept: display_path(&entry.kept),
+                size: entry.size,
+            });
+            Ok(rows.collect())
+        })
+    }
+
+    pub fn restore(&self, ids: &[i64]) -> Result<Done> {
+        let ids: HashSet<i64> = ids.iter().copied().collect();
+        self.run(|database| {
+            let mut entries = cleanup::quarantined(database).map_err(message)?;
+            entries.retain(|entry| ids.contains(&entry.id));
+            // Unlike the old path, the path in quarantine names just one file.
+            let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.quarantined).collect();
+            let changes =
+                cleanup::restore(database, Some(&paths), &self.cancel).map_err(message)?;
+            Ok(self.done(&changes))
+        })
+    }
+
+    /// Deletes files from quarantine for good. The user must have typed "delete".
+    pub fn delete(&self, ids: &[i64], typed: &str) -> Result<Done> {
+        if typed.trim() != "delete" {
+            return Err("Nothing was deleted.".into());
+        }
+        let ids: HashSet<i64> = ids.iter().copied().collect();
+        self.run(|database| {
+            let mut entries = cleanup::quarantined(database).map_err(message)?;
+            entries.retain(|entry| ids.contains(&entry.id));
+            let changes = cleanup::delete(database, &entries, &self.cancel).map_err(message)?;
+            Ok(self.done(&changes))
+        })
+    }
+
+    pub fn protect(&self, folders: &[PathBuf]) -> Result<Vec<String>> {
+        self.run(|database| {
+            for folder in folders {
+                database.protect(folder).map_err(message)?;
+            }
+            protected(database)
+        })
+    }
+
+    pub fn unprotect(&self, index: usize) -> Result<Vec<String>> {
+        self.run(|database| {
+            let folders = database.protected_folders().map_err(message)?;
+            if let Some(folder) = folders.get(index) {
+                database.unprotect(folder).map_err(message)?;
+            }
+            protected(database)
+        })
+    }
+}
+
+fn protected(database: &Database) -> Result<Vec<String>> {
+    let folders = database.protected_folders().map_err(message)?;
+    Ok(folders.iter().map(|path| display_path(path)).collect())
+}
+
+fn progress_text(progress: Progress) -> ProgressText {
+    let (text, done, total) = match progress {
+        Progress::Finding { files } => (format!("Found {files} files"), 0, 0),
+        Progress::Hashing { done, total } => {
+            (format!("Checked {done} of {total} files"), done, total)
+        }
+        Progress::Fingerprinting { done, total } => {
+            (format!("Listened to {done} of {total} songs"), done, total)
+        }
+        Progress::Comparing { done, total } => {
+            (format!("Compared {done} of {total} songs"), done, total)
+        }
+    };
+    ProgressText { text, done, total }
+}
+
+/// Passes on a few updates per second, not one per file.
+struct Throttle<'a> {
+    send: &'a (dyn Fn(ProgressText) + Sync),
+    last: Mutex<Instant>,
+}
+
+impl<'a> Throttle<'a> {
+    fn new(send: &'a (dyn Fn(ProgressText) + Sync)) -> Self {
+        Self {
+            send,
+            last: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn show(&self, text: impl FnOnce() -> ProgressText) {
+        // If it is locked, another thread is already sending.
+        if let Ok(mut last) = self.last.try_lock()
+            && last.elapsed() > PROGRESS_INTERVAL
+        {
+            *last = Instant::now();
+            (self.send)(text());
+        }
+    }
+}

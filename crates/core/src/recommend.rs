@@ -1,5 +1,6 @@
 //! Suggests which copy of a song to keep.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::BufReader;
@@ -21,36 +22,55 @@ pub struct Details {
     pub bitrate: u32,
     /// How many of title, artist, album and cover image the tags hold.
     pub tags: u8,
+    /// 0 if unknown.
+    pub seconds: u32,
+    pub title: Option<String>,
+    pub artist: Option<String>,
 }
 
 impl Details {
-    pub fn read(path: &Path, protected: bool, modified_ns: i64) -> Self {
+    /// Reads what the tags say about a file. Unreadable tags count as no tags.
+    pub fn of_file(path: &Path) -> Self {
+        Self::read(path, false, 0)
+    }
+
+    pub(crate) fn read(path: &Path, protected: bool, modified_ns: i64) -> Self {
         // Odd tags count as no tags.
         let read = catch_unwind(AssertUnwindSafe(|| read_tags(path)));
-        let (bitrate, tags) = read.ok().flatten().unwrap_or_default();
         Self {
             path: path.to_owned(),
             protected,
             modified_ns,
-            bitrate,
-            tags,
+            ..read.ok().flatten().unwrap_or_default()
         }
     }
 }
 
-fn read_tags(path: &Path) -> Option<(u32, u8)> {
+fn read_tags(path: &Path) -> Option<Details> {
     let reader = BufReader::new(File::open(path).ok()?);
     let file = Probe::with_file_type(reader, FileType::Mpeg)
         .options(ParseOptions::new())
         .read()
         .ok()?;
     let has = |test: &dyn Fn(&lofty::tag::Tag) -> bool| u8::from(file.tags().iter().any(test));
-    let filled = |text: Option<std::borrow::Cow<str>>| text.is_some_and(|t| !t.trim().is_empty());
-    let tags = has(&|tag| filled(tag.title()))
-        + has(&|tag| filled(tag.artist()))
-        + has(&|tag| filled(tag.album()))
+    let filled = |text: Option<Cow<str>>| {
+        let text = text?.trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    };
+    let title = file.tags().iter().find_map(|tag| filled(tag.title()));
+    let artist = file.tags().iter().find_map(|tag| filled(tag.artist()));
+    let tags = u8::from(title.is_some())
+        + u8::from(artist.is_some())
+        + has(&|tag| filled(tag.album()).is_some())
         + has(&|tag| !tag.pictures().is_empty());
-    Some((file.properties().audio_bitrate().unwrap_or(0), tags))
+    Some(Details {
+        bitrate: file.properties().audio_bitrate().unwrap_or(0),
+        tags,
+        seconds: file.properties().duration().as_secs_f64().round() as u32,
+        title,
+        artist,
+        ..Details::default()
+    })
 }
 
 /// Names like "Copy of x", "x - Copy" and "x (1)".

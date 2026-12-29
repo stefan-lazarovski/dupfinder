@@ -94,6 +94,7 @@ specs/             one file per piece of work
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+npm run check --prefix apps/desktop
 ```
 
 ## Milestones
@@ -102,6 +103,6 @@ cargo test --workspace
 - [x] 2. Read-only scanner: Identical and Same audio
 - [x] 3. Fingerprint matching: Likely and Possible
 - [x] 4. Cleanup: quarantine, restore, undo log
-- [ ] 5. Desktop app and Windows installer (completes the MVP)
+- [x] 5. Desktop app and Windows installer (completes the MVP)
 
 Not in the MVP: images, other audio formats, tag editing, online lookup, automatic cleanup.

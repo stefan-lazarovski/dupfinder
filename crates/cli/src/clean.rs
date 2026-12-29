@@ -12,7 +12,7 @@ pub fn clean(database: &mut Database, mut args: Args, cancel: &AtomicBool) -> Re
     let apply = args.flag("--apply");
     let remove = args.values("--remove")?;
     args.none()?;
-    let plan = cleanup::plan(database, &remove)?;
+    let plan = cleanup::plan(database, (!remove.is_empty()).then_some(remove.as_slice()))?;
     if !apply {
         print(&describe(&plan))?;
         return Ok(ExitCode::SUCCESS);

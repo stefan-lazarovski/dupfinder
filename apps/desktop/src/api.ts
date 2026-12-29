@@ -1,0 +1,61 @@
+// The commands of the Rust side. See src-tauri/src/session.rs and results.rs.
+import { Channel, invoke } from '@tauri-apps/api/core'
+
+export type Level = 'identical' | 'same_audio' | 'likely' | 'possible'
+
+export type FileRow = {
+  id: number
+  name: string
+  folder: string
+  size: number
+  bitrate: number
+  seconds: number
+  title: string | null
+  artist: string | null
+  protected: boolean
+  available: boolean
+  removable: boolean
+  suggested: boolean
+  note: string | null
+  better: { id: number; name: string; level: Level; reason: string } | null
+}
+export type GroupRow = { level: Level; reason: string; files: FileRow[] }
+export type Problem = { path: string; detail: string }
+export type Results = { groups: GroupRow[]; problems: Problem[]; files: number }
+export type Skipped = { path: string; reason: string }
+export type Start = {
+  folders: string[]
+  protected: string[]
+  quarantined: number
+  warnings: Skipped[]
+}
+export type Progress = { text: string; done: number; total: number }
+export type Checked = { files: number; likely: number; bytes: number; skipped: Skipped[] }
+export type Done = { files: number; skipped: Skipped[]; cancelled: boolean }
+export type Quarantined = { id: number; path: string; kept: string; size: number }
+
+function withProgress<T>(command: string, show: (progress: Progress) => void): Promise<T> {
+  const progress = new Channel<Progress>()
+  progress.onmessage = show
+  return invoke<T>(command, { progress })
+}
+
+export const api = {
+  start: () => invoke<Start>('start'),
+  cancel: () => invoke<void>('cancel'),
+  addFolders: () => invoke<string[]>('add_folders'),
+  removeFolder: (index: number) => invoke<string[]>('remove_folder', { index }),
+  scan: (show: (progress: Progress) => void) => withProgress<Results | null>('scan', show),
+  results: () => invoke<Results | null>('results'),
+  check: (ids: number[]) => invoke<Checked>('check', { ids }),
+  clean: (show: (progress: Progress) => void) => withProgress<Done>('clean', show),
+  quarantine: () => invoke<Quarantined[]>('quarantine'),
+  restore: (ids: number[]) => invoke<Done>('restore', { ids }),
+  delete: (ids: number[], typed: string) => invoke<Done>('delete', { ids, typed }),
+  protect: () => invoke<string[]>('protect'),
+  unprotect: (index: number) => invoke<string[]>('unprotect', { index }),
+  showInFolder: (id: number) => invoke<void>('show_in_folder', { id }),
+}
+
+/** Tauri serves the `music` protocol under this address on Windows. */
+export const musicUrl = (id: number) => `http://music.localhost/${id}`

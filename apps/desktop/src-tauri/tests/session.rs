@@ -1,0 +1,282 @@
+//! Calls the commands behind the window directly, also in ways the window never would.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
+
+use dupfinder_core::Database;
+use dupfinder_desktop::{FileRow, GroupRow, Results, Session, media};
+use xtask::testset::{self, Config};
+
+/// Generated once and copied for each test, because encoding is slow.
+fn test_set() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-test-set");
+        let _ = fs::remove_dir_all(&folder);
+        let config = Config {
+            seed: 1,
+            songs: 2,
+            detailed: 2,
+            target_secs: 45.0,
+        };
+        testset::generate(&folder, config).unwrap();
+        folder
+    })
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    session: Session,
+    /// Comes last, because the folder can only be removed once the database is closed.
+    _cleanup: Cleanup,
+}
+
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fixture {
+    /// A small test set that is already scanned.
+    fn new() -> (Self, Results) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("dupfinder-app-{}-{id}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        copy(test_set(), &root.join("music"));
+        let session = Session::new(root.join("library.db"));
+        let fixture = Self {
+            _cleanup: Cleanup(root.clone()),
+            root,
+            session,
+        };
+        assert!(fixture.session.start().unwrap().folders.is_empty());
+        fixture
+            .session
+            .add_folders(vec![fixture.root.join("music")]);
+        let results = fixture.session.scan(&|_| {}).unwrap().unwrap();
+        (fixture, results)
+    }
+
+    fn files(&self) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![self.root.join("music")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let time = fs::metadata(&path).unwrap().modified().unwrap();
+                    files.insert(path.clone(), (time, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files
+    }
+
+    fn quarantine_ids(&self) -> Vec<i64> {
+        let rows = self.session.quarantine().unwrap();
+        rows.iter().map(|row| row.id).collect()
+    }
+}
+
+fn files(results: &Results) -> impl Iterator<Item = &FileRow> {
+    results.groups.iter().flat_map(|group| &group.files)
+}
+
+fn suggested(results: &Results) -> Vec<usize> {
+    let suggested = files(results).filter(|file| file.suggested);
+    suggested.map(|file| file.id).collect()
+}
+
+fn ids(group: &GroupRow) -> Vec<usize> {
+    group.files.iter().map(|file| file.id).collect()
+}
+
+#[test]
+fn an_unticked_file_never_moves() {
+    let (fixture, results) = Fixture::new();
+    let before = fixture.files();
+    let mut chosen = suggested(&results);
+    assert_eq!(chosen.len(), 12);
+    let unticked = fixture.session.file(chosen.remove(0)).unwrap();
+
+    let checked = fixture.session.check(&chosen).unwrap();
+    assert_eq!(
+        (checked.files, checked.likely, checked.skipped.len()),
+        (11, 0, 0)
+    );
+    assert_eq!(fixture.files(), before, "checking changed something");
+    let done = fixture.session.clean(&|_| {}).unwrap();
+    assert_eq!((done.files, done.skipped.len()), (11, 0));
+    assert!(unticked.exists());
+    // A confirmation counts once.
+    assert!(fixture.session.clean(&|_| {}).is_err());
+
+    let after = fixture.session.results().unwrap().unwrap();
+    assert!(files(&after).all(|file| fixture.session.file(file.id).unwrap().exists()));
+    assert_eq!(suggested(&after).len(), 1);
+
+    let done = fixture.session.restore(&fixture.quarantine_ids()).unwrap();
+    assert_eq!((done.files, done.skipped.len()), (11, 0));
+    assert_eq!(fixture.files(), before);
+    let restored = fixture.session.results().unwrap().unwrap();
+    assert_eq!(files(&restored).count(), files(&results).count());
+}
+
+#[test]
+fn unsafe_requests_are_refused() {
+    let (fixture, results) = Fixture::new();
+    let before = fixture.files();
+    let session = &fixture.session;
+    let clean = |ids: &[usize]| {
+        let checked = session.check(ids).unwrap();
+        assert_eq!((checked.files, checked.skipped.len()), (0, ids.len()));
+        assert_eq!(session.clean(&|_| {}).unwrap().files, 0);
+    };
+
+    // Every copy of a song.
+    let group = &results.groups[0];
+    assert_eq!(group.level, "likely");
+    clean(&ids(group));
+
+    // Files that are only a Possible match.
+    let grouped: Vec<usize> = results
+        .groups
+        .iter()
+        .filter(|group| group.level != "possible")
+        .flat_map(ids)
+        .collect();
+    let mut possible = files(&results).map(|file| file.id).collect::<Vec<_>>();
+    possible.retain(|id| !grouped.contains(id));
+    possible.sort_unstable();
+    possible.dedup();
+    assert!(
+        !possible.is_empty(),
+        "the test set should have Possible matches"
+    );
+    clean(&possible);
+    let mut rows = files(&results).filter(|file| possible.contains(&file.id));
+    assert!(rows.all(|file| !file.removable && !file.suggested));
+
+    // Protected files, also if they were confirmed before being protected.
+    let chosen = suggested(&results);
+    session.check(&chosen).unwrap();
+    session.protect(&[fixture.root.join("music")]).unwrap();
+    assert_eq!(session.clean(&|_| {}).unwrap().files, 0);
+    clean(&chosen);
+    let results = session.results().unwrap().unwrap();
+    assert!(files(&results).all(|file| !file.removable && !file.suggested));
+    assert!(session.unprotect(0).unwrap().is_empty());
+
+    // Files of an earlier scan, and files that never were in the results.
+    session.scan(&|_| {}).unwrap().unwrap();
+    assert!(session.check(&chosen).is_err());
+    assert!(session.clean(&|_| {}).is_err());
+    assert!(session.check(&[usize::MAX]).is_err());
+    assert!(session.file(chosen[0]).is_none());
+    session.check(&[]).unwrap();
+    assert_eq!(session.clean(&|_| {}).unwrap().files, 0);
+    assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn deleting_needs_the_typed_word() {
+    let (fixture, results) = Fixture::new();
+    let chosen = suggested(&results);
+    fixture.session.check(&chosen).unwrap();
+    fixture.session.clean(&|_| {}).unwrap();
+    let quarantined = fixture.quarantine_ids();
+    for typed in ["", "yes", "Delete it"] {
+        assert!(fixture.session.delete(&quarantined, typed).is_err());
+    }
+    assert_eq!(fixture.quarantine_ids(), quarantined);
+    let done = fixture.session.delete(&quarantined[..5], "delete").unwrap();
+    assert_eq!(done.files, 5);
+    assert_eq!(fixture.quarantine_ids(), quarantined[5..]);
+}
+
+#[test]
+fn scans_can_be_cancelled_and_keep_the_old_results() {
+    let (fixture, results) = Fixture::new();
+    let first = fixture.session.file(results.groups[0].files[0].id);
+    let busy = AtomicU32::new(0);
+    let outcome = fixture.session.scan(&|_| {
+        // While it runs, nothing else can use the database.
+        busy.fetch_add(
+            u32::from(fixture.session.results().is_err()),
+            Ordering::Relaxed,
+        );
+    });
+    assert!(outcome.unwrap().is_some());
+    assert!(busy.load(Ordering::Relaxed) > 0);
+    assert!(
+        fixture
+            .session
+            .file(results.groups[0].files[0].id)
+            .is_none()
+    );
+    assert!(first.is_some());
+
+    // Remove the stored hashes, so that the scan has enough to do.
+    let session = Session::new(fixture.root.join("other.db"));
+    session.start().unwrap();
+    session.add_folders(vec![fixture.root.join("music")]);
+    let outcome = session.scan(&|_| session.cancel()).unwrap();
+    assert!(outcome.is_none());
+    assert!(
+        session.scan(&|_| {}).unwrap().is_some(),
+        "it can scan again"
+    );
+}
+
+#[test]
+fn a_second_program_is_refused() {
+    let (fixture, _) = Fixture::new();
+    let path = fixture.root.join("library.db");
+    let second = Session::new(path.clone());
+    assert!(second.start().unwrap_err().contains("already running"));
+    assert!(second.results().is_err());
+    assert!(Database::open(&path).is_err());
+}
+
+#[test]
+fn serves_whole_files_in_parts() {
+    let (fixture, results) = Fixture::new();
+    let path = fixture.session.file(results.groups[0].files[0].id).unwrap();
+    let whole = fs::read(&path).unwrap();
+    let mut read = Vec::new();
+    while read.len() < whole.len() {
+        let range = format!("bytes={}-", read.len());
+        let part = media::read_part(&path, Some(&range)).unwrap().unwrap();
+        assert_eq!(
+            (part.start, part.total),
+            (read.len() as u64, whole.len() as u64)
+        );
+        read.extend(part.bytes);
+    }
+    assert!(read == whole);
+    let after = format!("bytes={}-", whole.len());
+    assert!(media::read_part(&path, Some(&after)).unwrap().is_none());
+}

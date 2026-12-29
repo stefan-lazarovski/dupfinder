@@ -85,7 +85,8 @@ impl Fixture {
 
     fn plan(&self, remove: &[&PathBuf]) -> Plan {
         let remove: Vec<_> = remove.iter().map(|path| path.to_path_buf()).collect();
-        plan(&self.database(), &remove).unwrap()
+        let remove = (!remove.is_empty()).then_some(remove.as_slice());
+        plan(&self.database(), remove).unwrap()
     }
 
     fn apply(&self, plan: &Plan) -> Changes {
@@ -223,6 +224,28 @@ fn cleans_and_restores_the_test_set() {
     assert!(restored.skipped.is_empty(), "{:?}", restored.skipped);
     assert_eq!(fixture.files(), before);
     assert!(!fixture.music().join(QUARANTINE).exists());
+}
+
+#[test]
+fn choosing_nothing_moves_nothing() {
+    let (fixture, _, _) = two_copies();
+    assert!(
+        plan(&fixture.database(), Some(&[]))
+            .unwrap()
+            .moves
+            .is_empty()
+    );
+    assert_eq!(fixture.plan(&[]).moves.len(), 1);
+}
+
+#[test]
+fn only_one_program_can_open_the_database() {
+    let fixture = Fixture::new();
+    let first = fixture.database();
+    let path = fixture.root.join("library.db");
+    assert!(matches!(Database::open(&path), Err(Error::InUse)));
+    drop(first);
+    assert!(Database::open(&path).is_ok());
 }
 
 #[test]

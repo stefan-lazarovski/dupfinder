@@ -1,0 +1,54 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f7f8f7, #17191a);
+  --panel: light-dark(#ffffff, #1f2223);
+  --line: light-dark(#dfe3e1, #33383a);
+  --text: light-dark(#1b2220, #e6e9e8);
+  --muted: light-dark(#5c6764, #9ba5a2);
+  --accent: light-dark(#0f6b5c, #5cc4b0);
+  --on-accent: light-dark(#ffffff, #0d1f1b);
+  --tint: light-dark(#e4f1ee, #223532);
+  --warn: light-dark(#8a4b00, #f0b46a);
+  --danger: light-dark(#a92b22, #ff8f85);
+  font: 14px/1.4 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { overflow: hidden; user-select: none; }
+h1, h2, p, ul { margin: 0; padding: 0; }
+h2 { font-size: 17px; font-weight: 600; }
+ul { list-style: none; }
+button, input { font: inherit; color: inherit; }
+button {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { background: var(--tint); }
+button:disabled { opacity: 0.45; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+button.danger { background: var(--danger); border-color: var(--danger); color: light-dark(#fff, #2a0c09); }
+button.danger:hover:not(:disabled) { background: var(--danger); filter: brightness(1.1); }
+button.plain { border-color: transparent; background: none; }
+input[type='text'], input[type='search'] {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.muted { color: var(--muted); }
+.cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.path { user-select: text; overflow-wrap: anywhere; }
+.page { flex: 1; min-height: 0; overflow: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+.row { display: flex; align-items: center; gap: 10px; }
+.grow { flex: 1; min-width: 0; }
+.list { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.list > li { display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
+.list > li + li { border-top: 1px solid var(--line); }

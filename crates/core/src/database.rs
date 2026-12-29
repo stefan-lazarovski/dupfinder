@@ -1,6 +1,7 @@
 //! Remembers hashes between scans, and the result of the last scan.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use dupfinder_audio::FINGERPRINT_VERSION;
@@ -176,13 +177,37 @@ pub struct Entry {
 /// A fingerprint, or the reason there is none.
 pub type Fingerprint = Result<Vec<u32>, String>;
 
-pub struct Database(Connection);
+/// Only one program at a time can have it open. Otherwise `cleanup::recover` in a second program
+/// could settle a move that the first one is still making.
+pub struct Database(
+    Connection,
+    #[expect(dead_code, reason = "holds the lock")] File,
+);
+
+/// The system releases the lock when the program ends, even if it crashes.
+fn lock(database: &Path) -> Result<File, Error> {
+    let mut path = database.as_os_str().to_owned();
+    path.push(".lock");
+    let failed = |e| Error::Folder(path.clone().into(), e);
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::InUse),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self, Error> {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(|e| Error::Folder(folder.into(), e))?;
         }
+        let lock = lock(path)?;
         let mut connection = Connection::open(path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         // The undo log must be on disk before a file is moved.
@@ -203,7 +228,7 @@ impl Database {
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
-        Ok(Self(connection))
+        Ok(Self(connection, lock))
     }
 
     pub(crate) fn entries(&self) -> Result<HashMap<PathBuf, Entry>, Error> {
@@ -381,7 +406,8 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn scanned_folders(&self) -> Result<Vec<PathBuf>, Error> {
+    /// The folders of the last scan.
+    pub fn scanned_folders(&self) -> Result<Vec<PathBuf>, Error> {
         self.paths("SELECT path FROM scanned_folders ORDER BY path")
     }
 

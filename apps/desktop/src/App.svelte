@@ -1,0 +1,493 @@
+<script lang="ts">
+  import { api, type Checked, type Done, type FileRow } from './api'
+  import type { Level, Progress, Results, Skipped } from './api'
+  import Dialog from './Dialog.svelte'
+  import { count, levelNames, size } from './format'
+  import GroupList from './GroupList.svelte'
+  import Player from './Player.svelte'
+  import Quarantine from './Quarantine.svelte'
+  import SkippedList from './SkippedList.svelte'
+
+  type Tab = 'duplicates' | 'quarantine' | 'protected'
+
+  let tab = $state<Tab>('duplicates')
+  let startError = $state('')
+  let ready = $state(false)
+  let folders = $state.raw<string[]>([])
+  let protectedFolders = $state.raw<string[]>([])
+  let quarantined = $state(0)
+  let results = $state.raw<Results | null>(null)
+  let ticked = $state.raw<ReadonlySet<number>>(new Set())
+  /** Set while a command runs. */
+  let progress = $state.raw<Progress | null>(null)
+  let canCancel = $state(false)
+  let busy = $derived(progress !== null)
+  let confirming = $state.raw<Checked | null>(null)
+  let message = $state.raw<{ title: string; text: string; skipped: Skipped[] } | null>(null)
+  let filter = $state<Level | 'all' | 'problems'>('all')
+  let search = $state('')
+  let player = $state<Player>()
+  let list = $state<GroupList>()
+
+  async function run<T>(text: string, action: () => Promise<T>): Promise<T | undefined> {
+    if (busy) return
+    progress = { text, done: 0, total: 0 }
+    try {
+      return await action()
+    } catch (e) {
+      message = { title: 'That did not work', text: String(e), skipped: [] }
+    } finally {
+      progress = null
+      canCancel = false
+    }
+  }
+
+  async function start() {
+    try {
+      const state = await api.start()
+      folders = state.folders
+      protectedFolders = state.protected
+      quarantined = state.quarantined
+      ready = true
+      if (state.warnings.length > 0) {
+        const title = 'An earlier move was interrupted'
+        const text = 'Connect the drive with these files and start Dupfinder again.'
+        message = { title, text, skipped: state.warnings }
+      }
+    } catch (e) {
+      startError = String(e)
+    }
+  }
+  start()
+
+  async function scan() {
+    player?.stop()
+    const found = await run('Looking for files', () => {
+      canCancel = true
+      return api.scan((next) => {
+        if (busy) progress = next
+      })
+    })
+    if (!found) return
+    results = found
+    ticked = new Set(allFiles(found).flatMap((file) => (file.suggested ? [file.id] : [])))
+    filter = 'all'
+    search = ''
+    list?.scrollToTop()
+  }
+
+  const allFiles = (from: Results) => from.groups.flatMap((group) => group.files)
+
+  /** Shows what is left after files moved. Ticks stay if they are still possible. */
+  async function refresh() {
+    const found = await run('Updating the results', api.results)
+    if (!found) return
+    const left = new Set(allFiles(found).flatMap((file) => (file.removable ? [file.id] : [])))
+    results = found
+    ticked = new Set([...ticked].filter((id) => left.has(id)))
+  }
+
+  function tick(changes: Map<number, boolean>) {
+    const next = new Set(ticked)
+    for (const [id, on] of changes) {
+      if (on) next.add(id)
+      else next.delete(id)
+    }
+    ticked = next
+  }
+
+  async function clean() {
+    confirming = null
+    player?.stop()
+    const done = await run('Moving files', () => {
+      canCancel = true
+      return api.clean((next) => {
+        if (busy) progress = next
+      })
+    })
+    if (!done) return
+    quarantined += done.files
+    await refresh()
+    showResult(`${count(done.files, 'file')} moved to quarantine`, done)
+  }
+
+  function showResult(title: string, done: Done) {
+    const text = done.cancelled ? 'You stopped it. The other files were not touched.' : ''
+    message = { title, text, skipped: done.skipped }
+  }
+
+  async function protect(action: () => Promise<string[]>) {
+    const changed = await run('Updating protected folders', action)
+    if (!changed) return
+    protectedFolders = changed
+    await refresh()
+  }
+
+  async function show(file: FileRow) {
+    try {
+      await api.showInFolder(file.id)
+    } catch (e) {
+      message = { title: 'The folder cannot be opened', text: String(e), skipped: [] }
+    }
+  }
+
+  let searchable = $derived(
+    (results?.groups ?? []).map((group) => ({
+      group,
+      text: group.files
+        .map((f) => [f.folder, f.name, f.artist, f.title].join('\n'))
+        .join('\n')
+        .toLowerCase(),
+    })),
+  )
+  let shown = $derived.by(() => {
+    const wanted = search.trim().toLowerCase()
+    return searchable
+      .filter(({ group }) => filter === 'all' || group.level === filter)
+      .filter(({ text }) => text.includes(wanted))
+      .map(({ group }) => group)
+  })
+  let counts = $derived.by(() => {
+    const counts = { identical: 0, same_audio: 0, likely: 0, possible: 0 }
+    for (const group of results?.groups ?? []) counts[group.level] += 1
+    return counts
+  })
+  let tickedBytes = $derived.by(() => {
+    const sizes = new Map(results ? allFiles(results).map((file) => [file.id, file.size]) : [])
+    return [...ticked].reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
+  })
+  const levels: Level[] = ['identical', 'same_audio', 'likely', 'possible']
+</script>
+
+{#snippet tabButton(name: Tab, label: string)}
+  <button class="tab" aria-current={tab === name ? 'page' : undefined} onclick={() => (tab = name)}>
+    {label}
+  </button>
+{/snippet}
+
+{#snippet filterButton(name: Level | 'all' | 'problems', label: string, n: number)}
+  <button
+    class="plain filter"
+    aria-pressed={filter === name}
+    onclick={() => {
+      filter = name
+      list?.scrollToTop()
+    }}
+  >
+    {label} <span class="muted">{n.toLocaleString('en')}</span>
+  </button>
+{/snippet}
+
+<div class="app">
+  {#if startError}
+    <div class="center">
+      <h2>Dupfinder cannot start</h2>
+      <p class="path">{startError}</p>
+      <button
+        class="primary"
+        onclick={() => {
+          startError = ''
+          start()
+        }}>Try again</button
+      >
+    </div>
+  {:else if ready}
+    <nav class="row">
+      {@render tabButton('duplicates', 'Duplicates')}
+      {@render tabButton('quarantine', quarantined ? `Quarantine (${quarantined})` : 'Quarantine')}
+      {@render tabButton('protected', 'Protected folders')}
+    </nav>
+
+    <div class={['view', { hidden: tab !== 'duplicates' }]}>
+      <div class="folders row">
+        <div class="grow chips">
+          {#each folders as folder, index (folder)}
+            <span class="chip">
+              <span class="cut" title={folder}>{folder}</span>
+              <button
+                class="plain"
+                disabled={busy}
+                aria-label="Do not scan {folder}"
+                onclick={async () => {
+                  folders = (await run('Updating folders', () => api.removeFolder(index))) ?? folders
+                }}>Remove</button
+              >
+            </span>
+          {:else}
+            <span class="muted">No folders yet</span>
+          {/each}
+        </div>
+        <button
+          disabled={busy}
+          onclick={async () => {
+            folders = (await run('Choosing folders', api.addFolders)) ?? folders
+          }}>Add folder…</button
+        >
+        <button class="primary" disabled={busy || folders.length === 0} onclick={scan}>
+          Scan
+        </button>
+      </div>
+
+      {#if results}
+        <div class="filters row">
+          {@render filterButton('all', 'All', results.groups.length)}
+          {#each levels as level}
+            {@render filterButton(level, levelNames[level], counts[level])}
+          {/each}
+          {#if results.problems.length > 0}
+            {@render filterButton('problems', 'Problems', results.problems.length)}
+          {/if}
+          <span class="grow"></span>
+          <input
+            type="search"
+            placeholder="Search names, folders and tags"
+            aria-label="Search"
+            bind:value={search}
+            oninput={() => list?.scrollToTop()}
+          />
+        </div>
+        {#if filter === 'problems'}
+          <div class="page">
+            <p class="muted">These files could not be fully checked. They are never moved.</p>
+            <SkippedList
+              skipped={results.problems.map(({ path, detail }) => ({ path, reason: detail }))}
+            />
+          </div>
+        {:else if shown.length === 0}
+          <div class="center">
+            <h2>{results.groups.length === 0 ? 'No duplicates found' : 'Nothing matches'}</h2>
+            <p class="muted">
+              {results.groups.length === 0
+                ? `Dupfinder checked ${count(results.files, 'file')}.`
+                : 'Try another search or filter.'}
+            </p>
+          </div>
+        {:else}
+          {#if filter === 'possible'}
+            <p class="hint">
+              These may be different versions of a song. Listen, and remove them in Explorer if you
+              want to.
+            </p>
+          {/if}
+          <GroupList
+            bind:this={list}
+            groups={shown}
+            roots={folders}
+            {ticked}
+            playing={player?.playing() ?? null}
+            disabled={busy}
+            ontick={tick}
+            onplay={(file, group) => player?.toggle(file, group)}
+            onshow={show}
+          />
+        {/if}
+        <footer class="row">
+          <span class="grow">
+            {count(ticked.size, 'file')} ticked, {size(tickedBytes)}
+          </span>
+          <button
+            class="primary"
+            disabled={busy || ticked.size === 0}
+            onclick={async () => {
+              confirming = (await run('Checking files', () => api.check([...ticked]))) ?? null
+            }}>Move to quarantine…</button
+          >
+        </footer>
+      {:else}
+        <div class="center">
+          <h2>Find duplicate songs</h2>
+          <p class="muted">
+            Add your music folders and scan. Scanning never changes your files. The first scan of a
+            large collection takes a while, later ones are quick.
+          </p>
+        </div>
+      {/if}
+    </div>
+
+    {#if tab === 'quarantine'}
+      <Quarantine
+        {run}
+        {busy}
+        onchange={(left) => {
+          const changed = left !== quarantined
+          quarantined = left
+          if (changed) refresh()
+        }}
+        onresult={showResult}
+      />
+    {:else if tab === 'protected'}
+      <div class="page">
+        <div class="row">
+          <div class="grow">
+            <h2>Protected folders</h2>
+            <p class="muted">Files in these folders are never moved, and are kept over other copies.</p>
+          </div>
+          <button disabled={busy} onclick={() => protect(api.protect)}>Add folder…</button>
+        </div>
+        {#if protectedFolders.length > 0}
+          <ul class="list">
+            {#each protectedFolders as folder, index (folder)}
+              <li>
+                <span class="grow path">{folder}</span>
+                <button disabled={busy} onclick={() => protect(() => api.unprotect(index))}>
+                  Stop protecting
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
+  {/if}
+
+  <Player
+    bind:this={player}
+    onerror={(text) => (message = { title: 'Playback failed', text, skipped: [] })}
+  />
+
+  {#if progress}
+    <div class="progress row" role="status">
+      <span class="grow">{progress.text}</span>
+      {#if progress.total > 0}
+        <progress value={progress.done} max={progress.total}></progress>
+      {:else}
+        <progress></progress>
+      {/if}
+      {#if canCancel}
+        <button onclick={() => api.cancel()}>Cancel</button>
+      {/if}
+    </div>
+  {/if}
+</div>
+
+{#if confirming}
+  {const { files, likely, bytes, skipped } = $derived(confirming)}
+  <Dialog
+    title={files === 0 ? 'Nothing to move' : `Move ${count(files, 'file')} to quarantine?`}
+    onclose={() => (confirming = null)}
+  >
+    {#if files > 0}
+      <p>
+        {size(bytes)} in total. You can restore them from the Quarantine tab until you delete them.
+      </p>
+    {/if}
+    {#if likely > 0}
+      <p>
+        <b>{count(likely, 'file')}</b> only sounded the same as the copy you keep. Listen first if you
+        have not.
+      </p>
+    {/if}
+    <SkippedList {skipped} />
+    <div class="row">
+      <span class="grow"></span>
+      <button onclick={() => (confirming = null)}>Cancel</button>
+      {#if files > 0}
+        <button class="primary" onclick={clean}>Move files</button>
+      {/if}
+    </div>
+  </Dialog>
+{:else if message}
+  <Dialog title={message.title} onclose={() => (message = null)}>
+    {#if message.text}<p class="path">{message.text}</p>{/if}
+    <SkippedList skipped={message.skipped} />
+    <div class="row">
+      <span class="grow"></span>
+      <button class="primary" onclick={() => (message = null)}>OK</button>
+    </div>
+  </Dialog>
+{/if}
+
+<style>
+  .app,
+  .view {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .view {
+    flex: 1;
+  }
+  .view.hidden {
+    display: none;
+  }
+  nav {
+    gap: 4px;
+    padding: 8px 12px 0;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .tab {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: none;
+    padding: 8px 12px;
+  }
+  .tab[aria-current] {
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+  .folders,
+  .filters,
+  footer {
+    padding: 10px 16px;
+  }
+  .filters {
+    padding-top: 0;
+    gap: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+  .filter[aria-pressed='true'] {
+    background: var(--tint);
+    font-weight: 600;
+  }
+  .filters input {
+    width: 250px;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 110px;
+    overflow: auto;
+  }
+  .chip {
+    display: flex;
+    align-items: center;
+    max-width: 100%;
+    padding-left: 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+  }
+  .hint {
+    padding: 10px 16px 0;
+  }
+  footer {
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .center {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 20px;
+    text-align: center;
+  }
+  .center p {
+    max-width: 460px;
+  }
+  .progress {
+    padding: 8px 16px;
+    border-top: 1px solid var(--line);
+    background: var(--tint);
+  }
+  progress {
+    width: 220px;
+    accent-color: var(--accent);
+  }
+</style>

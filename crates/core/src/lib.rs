@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 pub use database::{Database, LoggedMove};
 pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
+pub use recommend::Details;
 pub use scan::{Options, Outcome, Progress, Report, scan};
 
 #[derive(Debug)]
@@ -24,6 +25,8 @@ pub enum Error {
     Database(rusqlite::Error),
     /// The database was made by a newer version of the app.
     NewerDatabase,
+    /// Another program has the database open.
+    InUse,
     Threads(rayon::ThreadPoolBuildError),
 }
 
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             Self::NewerDatabase => {
                 f.write_str("the database was made by a newer version of this app")
             }
+            Self::InUse => f.write_str("dupfinder is already running, so close it first"),
             Self::Threads(e) => write!(f, "could not start the scan: {e}"),
         }
     }

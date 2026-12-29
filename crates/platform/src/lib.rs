@@ -12,7 +12,8 @@ pub struct FileId {
     index: u64,
 }
 
-/// The app's data folder. It may not exist yet.
+/// The app's data folder. It may not exist yet. Not called just "dupfinder", because that is the
+/// folder the Windows installer puts the program in.
 pub fn data_dir() -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
     let base = if cfg!(windows) {
@@ -23,12 +24,12 @@ pub fn data_dir() -> Option<PathBuf> {
             None => Path::new(&set("HOME")?).join(".local/share"),
         }
     };
-    Some(base.join("dupfinder"))
+    Some(base.join("dupfinder-data"))
 }
 
 pub use imp::{
     file_id, is_online_only, link_count, move_new, open_for_move, open_locked, path_from_bytes,
-    path_to_bytes,
+    path_to_bytes, show_in_folder,
 };
 
 #[cfg(windows)]
@@ -36,6 +37,8 @@ mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
 
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -97,6 +100,26 @@ mod imp {
         Ok(())
     }
 
+    /// Opens Explorer with the file selected.
+    pub fn show_in_folder(path: &Path) -> io::Result<()> {
+        // Explorer does not know the prefix for long paths.
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let prefix = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let plain = if let Some(share) = wide.strip_prefix(&prefix(r"\\?\UNC\")[..]) {
+            [prefix(r"\\"), share.to_vec()].concat()
+        } else {
+            let rest = wide.strip_prefix(&prefix(r"\\?\")[..]);
+            rest.unwrap_or(&wide).to_vec()
+        };
+        // Explorer reads its arguments in its own way: the quotes go around the path only. A
+        // path cannot contain quotes itself.
+        let mut argument = OsString::from("/select,\"");
+        argument.push(OsString::from_wide(&plain));
+        argument.push("\"");
+        Command::new("explorer.exe").raw_arg(argument).spawn()?;
+        Ok(())
+    }
+
     pub fn file_id(file: &File) -> io::Result<FileId> {
         let info = information(file)?;
         Ok(FileId {
@@ -128,6 +151,7 @@ mod imp {
 mod imp {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
 
     use super::*;
 
@@ -156,6 +180,13 @@ mod imp {
     pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
         std::fs::hard_link(from, to)?;
         std::fs::remove_file(from)
+    }
+
+    /// Opens the folder that holds the file.
+    pub fn show_in_folder(path: &Path) -> io::Result<()> {
+        let folder = path.parent().unwrap_or(path);
+        Command::new("xdg-open").arg(folder).spawn()?;
+        Ok(())
     }
 
     pub fn file_id(file: &File) -> io::Result<FileId> {
