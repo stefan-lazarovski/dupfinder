@@ -12,6 +12,9 @@ Music can be MP3, FLAC, M4A, OGG or WAV. For Opus and WMA files, only exact copi
 | Likely | The whole song sounds the same | No |
 | Possible | Partly the same, or a remix, live version or edit | Never |
 
+You can tick Likely and Possible matches yourself. Listen first: a Possible match can be a
+different version that you want to keep.
+
 Scanning never changes your files. Cleaning up moves files to a folder called
 `.dupfinder-quarantine`, inside the folder you scanned. You can restore them until you
 delete them, and at least one copy of each song always stays.

@@ -391,13 +391,15 @@ fn a_crash_at_any_step_loses_nothing() {
 
 #[test]
 fn an_upgrade_keeps_the_undo_log() {
-    let to_4 = "DROP TABLE looks; DROP TABLE last_scan;
+    let to_6 = "ALTER TABLE moves DROP COLUMN level;";
+    let to_5 = format!("{to_6} DROP TABLE looks;");
+    let to_4 = "ALTER TABLE moves DROP COLUMN level; DROP TABLE looks; DROP TABLE last_scan;
         ALTER TABLE scanned_folders RENAME TO new_folders;
         CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
         INSERT INTO scanned_folders SELECT path FROM new_folders;
         DROP TABLE new_folders;";
     let to_3 = format!("{to_4} DROP TABLE notes;");
-    for (version, undo) in [(3, to_3.as_str()), (4, to_4), (5, "DROP TABLE looks;")] {
+    for (version, undo) in [(3, to_3.as_str()), (4, to_4), (5, &to_5), (6, to_6)] {
         let (fixture, _, extra) = two_copies();
         fixture.apply(&fixture.plan(&[]));
         // Take the database back to an older version.
@@ -406,7 +408,15 @@ fn an_upgrade_keeps_the_undo_log() {
             .unwrap();
         drop(old);
         assert_eq!(fixture.in_quarantine(), 1);
+        let entry = quarantined(&fixture.database()).unwrap().remove(0);
+        assert_eq!(entry.level, None);
         assert_eq!(fixture.restore_all().done, [extra]);
+        // What an older version moved can also still be deleted.
+        fixture.apply(&fixture.plan(&[]));
+        let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
+        old.execute("UPDATE moves SET level = NULL", []).unwrap();
+        drop(old);
+        assert_eq!(fixture.delete_all().done.len(), 1);
         let folders = fixture.database().scanned_folders(Kind::Music).unwrap();
         assert_eq!(folders, [fixture.music()]);
         assert_eq!(fixture.database().last_kind().unwrap(), Kind::Music);
@@ -603,6 +613,134 @@ fn kept_copies_can_be_replaced_later() {
     fixture.apply(&fixture.plan(&[&a]));
     assert_eq!(fixture.delete_all().done.len(), 2);
     assert!(b.exists());
+}
+
+/// One song at three bitrates. The names say that these are different versions, so each pair is
+/// a Possible match.
+fn three_versions() -> (Fixture, [PathBuf; 3]) {
+    use xtask::mp3::Bitrate::{Kbps128, Kbps192, Kbps320};
+    let fixture = Fixture::new();
+    let versions = [
+        ("song.mp3", Kbps128),
+        ("song (live).mp3", Kbps192),
+        ("song (remix).mp3", Kbps320),
+    ];
+    let paths = versions.map(|(name, bitrate)| fixture.write(name, &song_at(bitrate)));
+    let report = fixture.scan();
+    assert!(report.groups.is_empty());
+    assert_eq!(report.possible.len(), 3);
+    (fixture, paths)
+}
+
+fn song_at(bitrate: xtask::mp3::Bitrate) -> Vec<u8> {
+    let song = xtask::synth::Song::new(Rng::new(5, 0), 40.0).render();
+    xtask::mp3::encode(&song, xtask::mp3::Encoding::cbr(bitrate)).unwrap()
+}
+
+#[test]
+fn possible_files_only_move_when_named() {
+    let (fixture, [a, b, _]) = three_versions();
+    let before = fixture.files();
+    let plan = fixture.plan(&[]);
+    assert!(plan.moves.is_empty() && plan.suggestions.is_empty());
+
+    let plan = fixture.plan(&[&a, &b]);
+    let levels: Vec<Level> = plan.moves.iter().map(|planned| planned.level).collect();
+    assert_eq!(levels, [Level::Possible; 2]);
+    assert_eq!(fixture.apply(&plan).done.len(), 2);
+    fixture.restore_all();
+    assert_eq!(fixture.files(), before);
+
+    // Deleting works while the other file is there.
+    fixture.apply(&fixture.plan(&[&a]));
+    assert_eq!(fixture.delete_all().done, [a]);
+}
+
+#[test]
+fn a_direct_partner_of_a_possible_file_stays() {
+    let (fixture, [a, b, c]) = three_versions();
+    let plan = fixture.plan(&[&a, &b, &c]);
+    assert!(plan.moves.is_empty());
+    assert_eq!(reasons(&plan.skipped), ["no other copy would be left"; 3]);
+
+    // Now a only resembles b, and b resembles c.
+    let bytes = dupfinder_platform::path_to_bytes;
+    let edited = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
+    let query = "DELETE FROM matches WHERE path_a IN (?1, ?2) AND path_b IN (?1, ?2)";
+    let removed = edited.execute(query, rusqlite::params![bytes(&a), bytes(&c)]);
+    assert_eq!(removed.unwrap(), 1);
+    drop(edited);
+    let plan = fixture.plan(&[&a, &b]);
+    assert_eq!(plan.moves.len(), 1);
+    assert_eq!((&plan.moves[0].path, &plan.moves[0].keep), (&b, &c));
+    assert_eq!(reasons(&plan.skipped), ["no other copy would be left"]);
+    assert_eq!(plan.skipped[0].path, a);
+
+    // b leaves first, then a has no partner any more.
+    fixture.apply(&fixture.plan(&[&b]));
+    assert!(fixture.plan(&[&a]).moves.is_empty());
+}
+
+#[test]
+fn possible_files_are_checked_like_others() {
+    let (fixture, [a, b, c]) = three_versions();
+    fs::hard_link(&b, b.with_file_name("name.txt")).unwrap();
+    let plan = fixture.plan(&[&b]);
+    assert_eq!(reasons(&plan.skipped), [HARD_LINKED]);
+    assert!(plan.moves.is_empty());
+
+    let early = fixture.plan(&[&a]);
+    fs::write(&a, mp3(3)).unwrap();
+    assert!(fixture.plan(&[&a]).moves.is_empty());
+    assert!(fixture.apply(&early).done.is_empty());
+
+    let early = fixture.plan(&[&c]);
+    assert_eq!(early.moves.len(), 1);
+    fixture.database().protect(&fixture.music()).unwrap();
+    assert!(fixture.plan(&[&c]).moves.is_empty());
+    assert!(fixture.apply(&early).done.is_empty());
+    assert!(a.exists() && b.exists() && c.exists());
+}
+
+#[test]
+fn deleting_a_possible_file_needs_the_very_file_it_matched() {
+    use xtask::mp3::Bitrate::{Kbps128, Kbps192, Kbps320};
+    // The kept file is later removed in favour of an identical copy.
+    let fixture = Fixture::new();
+    let plain = fixture.write("song.mp3", &song_at(Kbps128));
+    let live = fixture.write("song (live).mp3", &song_at(Kbps192));
+    fixture.write("song (live) 2.mp3", &song_at(Kbps192));
+    let report = fixture.scan();
+    let kept = &report.possible[0];
+    let kept = [&kept.a, &kept.b].into_iter().find(|p| **p != plain);
+    let kept = kept.unwrap().clone();
+    fixture.apply(&fixture.plan(&[&plain]));
+    fixture.apply(&fixture.plan(&[&kept]));
+    let changes = fixture.delete_all();
+    assert_eq!(changes.done, [kept]);
+    assert!(changes.skipped[0].reason.contains("last copy"));
+    assert_eq!(fixture.in_quarantine(), 1);
+    drop((fixture, live));
+
+    // A Likely match whose kept file later leaves for a file that is only Possible.
+    let fixture = Fixture::new();
+    let low = fixture.write("song.mp3", &song_at(Kbps128));
+    let high = fixture.write("song b.mp3", &song_at(Kbps320));
+    fixture.write("song (live).mp3", &song_at(Kbps192));
+    fixture.scan();
+    // The group keeps a file, although both also resemble the live version.
+    let both = fixture.plan(&[&low, &high]);
+    assert!(both.moves.is_empty());
+    assert_eq!(reasons(&both.skipped), ["no other copy would be left"; 2]);
+    let plan = fixture.plan(&[&low]);
+    assert_eq!(plan.moves[0].level, Level::Likely);
+    fixture.apply(&plan);
+    let plan = fixture.plan(&[&high]);
+    assert_eq!(plan.moves[0].level, Level::Possible);
+    fixture.apply(&plan);
+    let changes = fixture.delete_all();
+    assert_eq!(changes.done, [high]);
+    assert_eq!(changes.skipped[0].path, low);
 }
 
 /// An empty song in a subfolder next to other files, scanned.

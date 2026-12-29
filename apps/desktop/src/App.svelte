@@ -313,8 +313,8 @@
           {#if filter === 'possible'}
             <p class="hint">
               {kind === 'pictures'
-                ? 'These may be different pictures. Click one to compare them, and remove one in Explorer if you want to.'
-                : 'These may be different versions of a song. Listen, and remove them in Explorer if you want to.'}
+                ? 'These may be different pictures. Click one to compare them, then tick the ones to remove.'
+                : 'These may be different versions of a song. Listen first, then tick the ones to remove.'}
             </p>
           {/if}
           <GroupList
@@ -433,7 +433,7 @@
     </div>
   </Dialog>
 {:else if confirming}
-  {const { files, likely, bytes, skipped } = $derived(confirming)}
+  {const { files, likely, possible, bytes, skipped } = $derived(confirming)}
   <Dialog
     title={files === 0 ? 'Nothing to move' : `Move ${count(files, confirmingEmpty ? 'empty file' : 'file')} to quarantine?`}
     onclose={() => (confirming = null)}
@@ -449,6 +449,14 @@
         {kind === 'pictures'
           ? 'only looked the same as the copy you keep. Compare them first if you have not.'
           : 'only sounded the same as the copy you keep. Listen first if you have not.'}
+      </p>
+    {/if}
+    {#if possible > 0}
+      <p>
+        <b>{count(possible, 'file')}</b>
+        {kind === 'pictures'
+          ? 'only looked similar to the one you keep, and can be a different picture. Compare them first if you have not.'
+          : 'only partly sounded like the one you keep, and can be a different version. Listen first if you have not.'}
       </p>
     {/if}
     <SkippedList {skipped} />

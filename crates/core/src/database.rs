@@ -10,10 +10,10 @@ use dupfinder_platform::{path_from_bytes, path_to_bytes};
 use rusqlite::{Connection, params};
 
 use crate::group::Hash;
-use crate::{Error, Kind, Problem, ProblemKind, Report, SoundMatch};
+use crate::{Error, Kind, Level, Problem, ProblemKind, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -80,6 +80,12 @@ CREATE TABLE matches (
     error    REAL NOT NULL,
     reason   TEXT NOT NULL
 );
+";
+
+const UPGRADE_TO_7: &str = "
+-- How the file matched the kept copy. NULL for older entries, which were never Possible,
+-- and for empty files.
+ALTER TABLE moves ADD COLUMN level TEXT;
 ";
 
 const UPGRADE_TO_6: &str = "
@@ -189,16 +195,19 @@ pub struct LoggedMove {
     pub quarantined: PathBuf,
     /// The copy that stayed. `None` for an empty file, which needs no copy.
     pub kept: Option<PathBuf>,
+    /// How it matched that copy. Unknown for moves of older versions, but never Possible then.
+    pub level: Option<Level>,
     pub size: u64,
     pub file_hash: Hash,
     pub state: MoveState,
 }
 
-/// A file in a group from the last scan.
+/// A file with a match in the last scan.
 #[derive(Clone, Debug)]
 pub struct GroupedFile {
     pub path: PathBuf,
-    pub group: i64,
+    /// `None` if it only has Possible matches.
+    pub group: Option<i64>,
     pub audio_hash: Hash,
     pub file_hash: Hash,
     /// Has other names (hard links), or is one.
@@ -288,7 +297,10 @@ impl Database {
             if version < 5 {
                 transaction.execute_batch(UPGRADE_TO_5)?;
             }
-            transaction.execute_batch(UPGRADE_TO_6)?;
+            if version < 6 {
+                transaction.execute_batch(UPGRADE_TO_6)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_7)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -566,6 +578,18 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The two files of each Possible match in the last scan.
+    pub(crate) fn possible_pairs(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+        let mut query = self.0.prepare(
+            "SELECT path_a, path_b FROM matches WHERE group_id IS NULL ORDER BY path_a, path_b",
+        )?;
+        let rows = query.query_map([], |row| {
+            let path = |bytes: Vec<u8>| path_from_bytes(&bytes);
+            Ok((path(row.get(0)?), path(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// What the last scan looked for.
     pub fn last_kind(&self) -> Result<Kind, Error> {
         let query = "SELECT kind FROM last_scan";
@@ -617,7 +641,7 @@ impl Database {
     /// Returns the undo log entries in any of the given states, oldest first.
     pub(crate) fn moves(&self, states: &[MoveState]) -> Result<Vec<LoggedMove>, Error> {
         let mut query = self.0.prepare(
-            "SELECT id, batch, original, quarantined, kept, size, file_hash, state
+            "SELECT id, batch, original, quarantined, kept, size, file_hash, state, level
              FROM moves ORDER BY id",
         )?;
         let path = |bytes: Vec<u8>| path_from_bytes(&bytes);
@@ -631,6 +655,10 @@ impl Database {
                 original: path(row.get(2)?),
                 quarantined: path(row.get(3)?),
                 kept: Some(path(row.get(4)?)).filter(|kept| !kept.as_os_str().is_empty()),
+                // An unknown name counts as the weakest match.
+                level: row
+                    .get::<_, Option<String>>(8)?
+                    .map(|name| Level::from_name(&name).unwrap_or(Level::Possible)),
                 size: row.get::<_, i64>(5)? as u64,
                 file_hash: row.get(6)?,
                 state: state.ok_or_else(unknown)?,
@@ -644,8 +672,8 @@ impl Database {
     /// Adds an undo log entry and returns its id. It is on disk when this returns.
     pub(crate) fn log_move(&mut self, entry: &LoggedMove) -> Result<i64, Error> {
         self.0.execute(
-            "INSERT INTO moves (batch, original, quarantined, kept, size, file_hash, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO moves (batch, original, quarantined, kept, size, file_hash, state, level)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 entry.batch,
                 path_to_bytes(&entry.original),
@@ -654,6 +682,7 @@ impl Database {
                 entry.size as i64,
                 entry.file_hash,
                 entry.state.as_str(),
+                entry.level.map(Level::as_str),
             ],
         )?;
         Ok(self.0.last_insert_rowid())

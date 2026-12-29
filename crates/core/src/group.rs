@@ -23,6 +23,17 @@ pub enum Level {
 }
 
 impl Level {
+    const ALL: [Self; 4] = [
+        Self::Identical,
+        Self::SameAudio,
+        Self::Likely,
+        Self::Possible,
+    ];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Identical => "identical",

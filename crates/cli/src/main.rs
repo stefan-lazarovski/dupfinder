@@ -26,7 +26,8 @@ Usage: dupfinder <command> [--db FILE]
       --json                Print the result as JSON
       --rehash              Read every file again instead of reusing stored results
   clean                     Show which duplicates of the last scan would be moved
-      --remove FILE         Move just this file. Can be used more than once
+      --remove FILE         Move just this file, also if it is a Likely or Possible match.
+                            Can be used more than once
       --empty               Move the empty files of the last scan instead
       --apply               Move them to quarantine
   quarantine list           Show the files in quarantine

@@ -36,7 +36,7 @@ export type Start = {
   warnings: Skipped[]
 }
 export type Progress = { text: string; done: number; total: number }
-export type Checked = { files: number; likely: number; bytes: number; skipped: Skipped[] }
+export type Checked = { files: number; likely: number; possible: number; bytes: number; skipped: Skipped[] }
 export type Done = { files: number; skipped: Skipped[]; cancelled: boolean }
 export type Quarantined = { id: number; path: string; kept: string | null; size: number }
 

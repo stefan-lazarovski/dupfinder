@@ -23,6 +23,8 @@ pub struct Details {
     pub size: u64,
     pub path: PathBuf,
     pub protected: bool,
+    /// Has several names (hard links).
+    pub linked: bool,
     pub modified_ns: i64,
     /// `None` for pictures, and if unknown.
     pub format: Option<Format>,

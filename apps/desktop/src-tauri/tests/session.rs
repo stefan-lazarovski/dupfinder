@@ -162,24 +162,11 @@ fn unsafe_requests_are_refused() {
     assert_eq!(group.level, "likely");
     clean(&ids(group));
 
-    // Files that are only a Possible match.
-    let grouped: Vec<usize> = results
-        .groups
-        .iter()
-        .filter(|group| group.level != "possible")
-        .flat_map(ids)
-        .collect();
-    let mut possible = files(&results).map(|file| file.id).collect::<Vec<_>>();
-    possible.retain(|id| !grouped.contains(id));
-    possible.sort_unstable();
-    possible.dedup();
-    assert!(
-        !possible.is_empty(),
-        "the test set should have Possible matches"
-    );
-    clean(&possible);
-    let mut rows = files(&results).filter(|file| possible.contains(&file.id));
-    assert!(rows.all(|file| !file.removable && !file.suggested));
+    // Everything.
+    let mut all: Vec<usize> = files(&results).map(|file| file.id).collect();
+    all.sort_unstable();
+    all.dedup();
+    clean(&all);
 
     // Protected files, also if they were confirmed before being protected.
     let chosen = suggested(&results);
@@ -200,6 +187,39 @@ fn unsafe_requests_are_refused() {
     session.check(&[]).unwrap();
     assert_eq!(session.clean(&|_| {}).unwrap().files, 0);
     assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn possible_files_move_when_ticked() {
+    let (fixture, results) = Fixture::new();
+    let before = fixture.files();
+    let session = &fixture.session;
+    let grouped: Vec<usize> = results
+        .groups
+        .iter()
+        .filter(|group| group.level != "possible")
+        .flat_map(ids)
+        .collect();
+    let mut possible = files(&results).map(|file| file.id).collect::<Vec<_>>();
+    possible.retain(|id| !grouped.contains(id));
+    possible.sort_unstable();
+    possible.dedup();
+    assert!(
+        !possible.is_empty(),
+        "the test set should have Possible matches"
+    );
+    let mut rows = files(&results).filter(|file| possible.contains(&file.id));
+    assert!(rows.all(|file| file.removable && !file.suggested));
+
+    let checked = session.check(&possible[..1]).unwrap();
+    assert_eq!((checked.files, checked.possible, checked.likely), (1, 1, 0));
+    assert_eq!(session.clean(&|_| {}).unwrap().files, 1);
+    let after = session.results().unwrap().unwrap();
+    assert!(files(&after).all(|file| file.id != possible[0]));
+    session.restore(&fixture.quarantine_ids()).unwrap();
+    assert_eq!(fixture.files(), before);
+    let restored = session.results().unwrap().unwrap();
+    assert_eq!(files(&restored).count(), files(&results).count());
 }
 
 #[test]

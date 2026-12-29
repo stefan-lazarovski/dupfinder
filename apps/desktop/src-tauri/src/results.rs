@@ -229,11 +229,21 @@ impl Builder<'_> {
 
     fn possible_file(&self, path: &Path) -> Option<FileRow> {
         let size = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
-        let known = self.details.get(path).copied().cloned();
-        let details = known.unwrap_or_else(|| Details::of_file(path, self.kind));
+        let known = self.details.get(path).copied();
+        let details = known.cloned();
+        let details = details.unwrap_or_else(|| Details::of_file(path, self.kind));
         let mut row = self.row(path, size, Some(&details))?;
+        row.available = known.is_some();
+        row.removable = known.is_some_and(|d| !d.protected && !d.linked);
+        row.note = self.notes.get(path).map(ToString::to_string);
+        if details.linked {
+            row.note = Some("it has several names (hard links)".to_owned());
+        }
+        // A file that is ticked because of a stronger match says so here too.
+        if !row.suggested {
+            row.better = None;
+        }
         row.suggested = false;
-        row.better = None;
         Some(row)
     }
 

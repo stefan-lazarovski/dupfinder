@@ -67,6 +67,7 @@ pub struct SkippedRow {
 pub struct Checked {
     pub files: usize,
     pub likely: usize,
+    pub possible: usize,
     pub bytes: u64,
     pub skipped: Vec<SkippedRow>,
 }
@@ -284,10 +285,16 @@ impl Session {
 
     /// Remembers the plan until the user confirms it.
     fn confirm(&self, plan: Plan) -> Checked {
-        let likely = |planned: &&cleanup::PlannedMove| planned.level == Level::Likely;
+        let at = |level| {
+            plan.moves
+                .iter()
+                .filter(|planned| planned.level == level)
+                .count()
+        };
         let checked = Checked {
             files: plan.moves.len() + plan.empty.len(),
-            likely: plan.moves.iter().filter(likely).count(),
+            likely: at(Level::Likely),
+            possible: at(Level::Possible),
             bytes: plan.moves.iter().map(|planned| planned.size).sum(),
             skipped: skipped_rows(&plan.skipped),
         };

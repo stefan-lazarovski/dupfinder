@@ -71,7 +71,8 @@ pub struct Plan {
     pub empty: Vec<PathBuf>,
     pub skipped: Vec<Skipped>,
     pub suggestions: Vec<Suggestion>,
-    /// All files of the last scan's groups that are still there and unchanged.
+    /// All files of the last scan's groups and Possible matches that are still there and
+    /// unchanged.
     pub details: Vec<Details>,
 }
 
@@ -93,18 +94,21 @@ struct Candidate {
 ///
 /// `None` selects the extra Identical and Same audio files, without pictures that another file
 /// belongs to. Otherwise this selects just the files
-/// in `remove`, which can also be Likely matches.
+/// in `remove`, which can also be Likely or Possible matches.
 pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Error> {
     let kind = database.last_kind()?;
     let mut plan = Plan {
         kind,
         ..Plan::default()
     };
-    let mut groups: BTreeMap<i64, Vec<Candidate>> = BTreeMap::new();
-    for candidate in candidates(database, kind, &mut plan.skipped)? {
+    let pairs = database.possible_pairs()?;
+    let candidates = candidates(database, kind, &pairs, &mut plan.skipped)?;
+    let mut groups: BTreeMap<i64, Vec<&Candidate>> = BTreeMap::new();
+    for candidate in &candidates {
         plan.details.push(candidate.details.clone());
-        let group = groups.entry(candidate.file.group).or_default();
-        group.push(candidate);
+        if let Some(group) = candidate.file.group {
+            groups.entry(group).or_default().push(candidate);
+        }
     }
 
     let Some(remove) = remove else {
@@ -120,21 +124,41 @@ pub fn plan(database: &Database, remove: Option<&[PathBuf]>) -> Result<Plan, Err
         .retain(|skipped| remove.contains(&skipped.path));
     let mut unknown = remove.clone();
     unknown.retain(|path| plan.skipped.iter().all(|skipped| skipped.path != *path));
-    for group in groups.values() {
-        let (chosen, rest): (Vec<_>, Vec<_>) = group
-            .iter()
-            .partition(|candidate| remove.contains(&candidate.file.path));
-        for candidate in chosen {
-            unknown.remove(&candidate.file.path);
-            // Prefer the strongest evidence: the same file, then the same audio.
-            let level = |other: &&Candidate| level(&candidate.file, &other.file);
-            let closest = rest.iter().copied().map(|other| level(&other)).min();
-            let nearest: Vec<_> = rest
-                .iter()
-                .copied()
-                .filter(|other| Some(level(other)) == closest)
-                .collect();
-            add_move(candidate, &nearest, &mut plan);
+    let by_path: HashMap<&Path, &Candidate> = candidates
+        .iter()
+        .map(|candidate| (candidate.file.path.as_path(), candidate))
+        .collect();
+    // Only direct partners: if A resembles B and B resembles C, A and C can be different songs.
+    let mut partners: HashMap<&Path, Vec<&Candidate>> = HashMap::new();
+    for (a, b) in &pairs {
+        for (path, other) in [(a, b), (b, a)] {
+            if let Some(other) = by_path.get(other.as_path()) {
+                partners.entry(path).or_default().push(other);
+            }
+        }
+    }
+    let is_chosen = |candidate: &Candidate| remove.contains(&candidate.file.path);
+    for candidate in candidates.iter().filter(|candidate| is_chosen(candidate)) {
+        unknown.remove(&candidate.file.path);
+        let group = candidate.file.group.and_then(|group| groups.get(&group));
+        let rest = staying(group, is_chosen);
+        if rest.is_empty() && group.is_some_and(|group| group.len() > 1) {
+            // A Possible match elsewhere does not stand in for a whole group.
+            add_move(candidate, &[], Level::Likely, &mut plan);
+            continue;
+        }
+        // Prefer the strongest evidence: the same file, then the same audio.
+        let level = |other: &&Candidate| level(&candidate.file, &other.file);
+        match rest.iter().map(level).min() {
+            Some(closest) => {
+                let nearest = rest.iter().copied();
+                let nearest: Vec<_> = nearest.filter(|other| level(other) == closest).collect();
+                add_move(candidate, &nearest, closest, &mut plan);
+            }
+            None => {
+                let rest = staying(partners.get(candidate.file.path.as_path()), is_chosen);
+                add_move(candidate, &rest, Level::Possible, &mut plan);
+            }
         }
     }
     for path in unknown {
@@ -170,17 +194,44 @@ pub fn plan_empty(database: &Database) -> Result<Plan, Error> {
     Ok(plan)
 }
 
+/// The files that the user did not choose to remove.
+fn staying<'a>(
+    files: Option<&Vec<&'a Candidate>>,
+    is_chosen: impl Fn(&Candidate) -> bool,
+) -> Vec<&'a Candidate> {
+    let files = files.into_iter().flatten().copied();
+    files.filter(|file| !is_chosen(file)).collect()
+}
+
 fn candidates(
     database: &Database,
     kind: Kind,
+    pairs: &[(PathBuf, PathBuf)],
     skipped: &mut Vec<Skipped>,
 ) -> Result<Vec<Candidate>, Error> {
     let protected = database.protected_folders()?;
     let entries = database.entries()?;
-    let checked: Vec<Result<Candidate, Option<Skipped>>> = database
-        .grouped_files()?
+    let mut files = database.grouped_files()?;
+    let mut known: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+    for path in pairs.iter().flat_map(|(a, b)| [a, b]) {
+        let Some(entry) = entries.get(path) else {
+            continue;
+        };
+        if let Ok(audio_hash) = entry.audio
+            && known.insert(path.clone())
+        {
+            files.push(GroupedFile {
+                path: path.clone(),
+                group: None,
+                audio_hash,
+                file_hash: entry.file_hash,
+                linked: false,
+            });
+        }
+    }
+    let checked: Vec<Result<Candidate, Option<Skipped>>> = files
         .into_par_iter()
-        .map(|file| {
+        .map(|mut file| {
             let metadata = match fs::metadata(&file.path) {
                 Ok(metadata) => metadata,
                 // Usually moved by an earlier cleanup.
@@ -189,16 +240,21 @@ fn candidates(
             };
             let known = entries.get(&file.path).map(|entry| entry.stamp);
             match stamp(&metadata) {
-                Ok(now) if known == Some(now) => Ok(Candidate {
-                    details: Details::read(
-                        &file.path,
-                        kind,
-                        is_protected(&file.path, &protected),
-                        now.modified_ns,
-                    ),
-                    size: now.size,
-                    file,
-                }),
+                Ok(now) if known == Some(now) => {
+                    if file.group.is_none() {
+                        // The scan only stores the other names of files in groups.
+                        let links = File::open(&file.path).and_then(|open| link_count(&open));
+                        file.linked = links.is_ok_and(|links| links > 1);
+                    }
+                    let protected = is_protected(&file.path, &protected);
+                    let mut details = Details::read(&file.path, kind, protected, now.modified_ns);
+                    details.linked = file.linked;
+                    Ok(Candidate {
+                        details,
+                        size: now.size,
+                        file,
+                    })
+                }
                 Ok(_) => {
                     let reason = "it changed after the last scan, so scan again first";
                     Err(Some(Skipped::new(&file.path, reason)))
@@ -237,7 +293,7 @@ fn best<'a>(files: &[&'a Candidate], same_audio: bool) -> Option<&'a Candidate> 
 }
 
 /// Selects all but one file of each audio. Different audio in one group is only a suggestion.
-fn select_extras(group: &[Candidate], plan: &mut Plan) {
+fn select_extras(group: &[&Candidate], plan: &mut Plan) {
     let mut by_audio: BTreeMap<Hash, Vec<&Candidate>> = BTreeMap::new();
     for candidate in group {
         let same = by_audio.entry(candidate.file.audio_hash).or_default();
@@ -259,7 +315,7 @@ fn select_extras(group: &[Candidate], plan: &mut Plan) {
                 plan.skipped.push(Skipped::new(&file.file.path, reason));
                 continue;
             }
-            add_move(file, &[keep], plan);
+            add_move(file, &[keep], level(&file.file, &keep.file), plan);
         }
     }
     if let (Some(keep), true) = (best(&kept, false), kept.len() > 1) {
@@ -278,8 +334,8 @@ fn select_extras(group: &[Candidate], plan: &mut Plan) {
     }
 }
 
-/// Plans to move `file`, keeping the best of `others`.
-fn add_move(file: &Candidate, others: &[&Candidate], plan: &mut Plan) {
+/// Plans to move `file`, keeping the best of `others`, which all match it at this level.
+fn add_move(file: &Candidate, others: &[&Candidate], level: Level, plan: &mut Plan) {
     let path = &file.file.path;
     let mut skip = |reason: &str| plan.skipped.push(Skipped::new(path, reason));
     if file.details.protected {
@@ -288,16 +344,14 @@ fn add_move(file: &Candidate, others: &[&Candidate], plan: &mut Plan) {
     if file.file.linked {
         return skip(HARD_LINKED);
     }
-    let same_audio = others
-        .iter()
-        .all(|other| other.file.audio_hash == file.file.audio_hash);
+    let same_audio = level <= Level::SameAudio;
     let Some(keep) = best(others, same_audio) else {
         return skip("no other copy would be left");
     };
     plan.moves.push(PlannedMove {
         path: path.clone(),
         keep: keep.file.path.clone(),
-        level: level(&file.file, &keep.file),
+        level,
         reason: recommend::reason(&keep.details, &file.details, same_audio),
         size: file.size,
         file_hash: file.file.file_hash,
@@ -374,6 +428,7 @@ fn quarantine_copy(
         original: planned.path.clone(),
         quarantined: PathBuf::new(),
         kept: Some(planned.keep.clone()),
+        level: Some(planned.level),
         size: planned.size,
         file_hash: planned.file_hash,
         state: MoveState::Quarantining,
@@ -400,6 +455,7 @@ fn quarantine_empty(
         original: path.to_owned(),
         quarantined: PathBuf::new(),
         kept: None,
+        level: None,
         size: 0,
         file_hash: blake3::hash(&[]).into(),
         state: MoveState::Quarantining,
@@ -567,7 +623,10 @@ pub fn delete(
 ) -> Result<Changes, Error> {
     let mut kept_by: HashMap<PathBuf, PathBuf> = HashMap::new();
     for entry in database.moves(&[MoveState::Quarantined, MoveState::Deleted])? {
-        if let Some(kept) = entry.kept {
+        if entry.level == Some(Level::Possible) {
+            // The other file can be a different song, so it does not stand in for this one.
+            kept_by.remove(&entry.original);
+        } else if let Some(kept) = entry.kept {
             kept_by.insert(entry.original, kept);
         }
     }
@@ -610,7 +669,10 @@ fn check_deletion(entry: &LoggedMove, kept_by: &HashMap<PathBuf, PathBuf>) -> Re
         let mut seen = HashSet::new();
         while !kept.is_file() {
             match kept_by.get(kept) {
-                Some(next) if seen.insert(kept) => kept = next,
+                // A copy of the kept file need not resemble a file that was only Possible.
+                Some(next) if entry.level != Some(Level::Possible) && seen.insert(kept) => {
+                    kept = next;
+                }
                 _ => {
                     let path = display_path(first);
                     return Err(format!("this may be the last copy, because {path} is gone"));

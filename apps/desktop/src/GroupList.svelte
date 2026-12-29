@@ -68,6 +68,13 @@
   }
   const stays = (file: FileRow) => file.available && !ticked.has(file.id)
 
+  function tickHint(group: GroupRow, file: FileRow): string {
+    if (file.note) return file.note
+    if (file.protected) return 'This file is in a protected folder'
+    if (canTick(group, file)) return 'Move this file to quarantine'
+    return 'One file has to stay, and the others are ticked'
+  }
+
   function keepOnly(group: GroupRow, keep: FileRow) {
     ontick(new Map(group.files.map((f) => [f.id, f.removable && f.id !== keep.id])))
   }
@@ -103,19 +110,15 @@
       {#if file}
         {const isTicked = $derived(ticked.has(file.id))}
         <div class={['file', { ticked: isTicked }]} style:top="{top}px" style:height="{FILE}px">
-          {#if group.level === 'possible'}
-            <span class="tick"></span>
-          {:else}
-            <label class="tick" title={file.note ?? 'Move this file to quarantine'}>
-              <input
-                type="checkbox"
-                aria-label="Remove {file.name}"
-                checked={isTicked}
-                disabled={disabled || !canTick(group, file)}
-                onchange={(e) => ontick(new Map([[file.id, e.currentTarget.checked]]))}
-              />
-            </label>
-          {/if}
+          <label class="tick" title={tickHint(group, file)}>
+            <input
+              type="checkbox"
+              aria-label="Remove {file.name}"
+              checked={isTicked}
+              disabled={disabled || !canTick(group, file)}
+              onchange={(e) => ontick(new Map([[file.id, e.currentTarget.checked]]))}
+            />
+          </label>
           {#if kind === 'pictures'}
             <button
               class="plain preview"
@@ -155,14 +158,12 @@
               <div class="best">Suggested to keep</div>
             {/if}
           </div>
-          {#if group.level !== 'possible'}
-            <button
-              class="plain"
-              {disabled}
-              title="Tick all other copies"
-              onclick={() => keepOnly(group, file)}>Keep only this</button
-            >
-          {/if}
+          <button
+            class="plain"
+            {disabled}
+            title={group.level === 'possible' ? 'Tick the other file' : 'Tick all other copies'}
+            onclick={() => keepOnly(group, file)}>Keep only this</button
+          >
           <button class="plain" onclick={() => onshow(file)}>Show in folder</button>
         </div>
       {:else}
