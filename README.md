@@ -1,12 +1,14 @@
 # Dupfinder
 
-Finds duplicate MP3 files, even with other names, tags or bitrates. Runs on Windows,
-without an account, and works offline.
+Finds duplicate songs, even with other names, tags, formats or bitrates, and duplicate
+pictures. Runs on Windows, without an account, and works offline.
+
+Music can be MP3, FLAC, M4A, OGG or WAV. For Opus and WMA files, only exact copies are found.
 
 | Match | Meaning | Ticked for removal |
 |---|---|---|
 | Identical | Same file contents | Yes |
-| Same audio | Same MP3 audio, other tags | Yes |
+| Same audio | Same sound data, other tags | Yes |
 | Likely | The whole song sounds the same | No |
 | Possible | Partly the same, or a remix, live version or edit | Never |
 

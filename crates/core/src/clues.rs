@@ -6,9 +6,11 @@ use std::io::{BufReader, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use lofty::config::ParseOptions;
-use lofty::file::{FileType, TaggedFileExt};
+use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
+
+use crate::recommend::file_type;
 
 pub const WORDS: [&str; 20] = [
     "acapella",
@@ -55,8 +57,9 @@ pub fn read_title(mut file: &File) -> String {
         .read_properties(false)
         .read_cover_art(false);
     let read = || {
+        let kind = file_type(dupfinder_audio::format(file).ok()?)?;
         file.rewind().ok()?;
-        let tagged = Probe::with_file_type(BufReader::new(file), FileType::Mpeg)
+        let tagged = Probe::with_file_type(BufReader::new(file), kind)
             .options(options)
             .read()
             .ok()?;

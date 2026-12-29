@@ -295,8 +295,10 @@ impl Database {
     }
 
     pub(crate) fn entries(&self) -> Result<HashMap<PathBuf, Entry>, Error> {
+        // Earlier versions only knew MP3, so a file they rejected may be fine in another format.
         let mut query = self.0.prepare(
-            "SELECT path, size, modified_ns, file_hash, audio_hash, invalid, title FROM files",
+            "SELECT path, size, modified_ns, file_hash, audio_hash, invalid, title FROM files
+             WHERE invalid IS NULL OR invalid NOT LIKE '%MP3 audio%'",
         )?;
         let rows = query.query_map([], |row| {
             let audio = match row.get::<_, Option<Hash>>(4)? {

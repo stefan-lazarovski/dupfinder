@@ -9,6 +9,7 @@ export type FileRow = {
   name: string
   folder: string
   size: number
+  format: string | null
   bitrate: number
   seconds: number
   title: string | null

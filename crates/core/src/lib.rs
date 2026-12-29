@@ -1,4 +1,4 @@
-//! Finds duplicate MP3s and pictures. Nothing in here changes a scanned file.
+//! Finds duplicate music files and pictures. Nothing in here changes a scanned file.
 
 pub mod cleanup;
 mod clues;
@@ -16,6 +16,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use database::{Database, LoggedMove};
+pub use dupfinder_audio::{Format, format as music_format, to_wav};
 pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
 pub use recommend::Details;
 pub use scan::{Options, Outcome, Progress, Report, scan};
@@ -81,7 +82,7 @@ impl From<rusqlite::Error> for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProblemKind {
     Empty,
-    /// Not an MP3 or a picture, or too damaged to be read as one.
+    /// Not music or a picture, or too damaged to be read as one.
     Invalid,
     Unreadable,
     /// Changed while it was being read.

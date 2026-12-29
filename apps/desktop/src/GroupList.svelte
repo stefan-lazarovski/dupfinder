@@ -85,6 +85,7 @@
   function describe(file: FileRow): string {
     const parts = [size(file.size)]
     if (file.bitrate > 0) parts.unshift(`${file.bitrate} kbps`)
+    if (file.format) parts.unshift(file.format)
     if (file.seconds > 0) parts.unshift(time(file.seconds))
     if (file.width > 0) parts.unshift(`${file.width} × ${file.height}`)
     return parts.join('  ·  ')

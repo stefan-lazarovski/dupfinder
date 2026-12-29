@@ -94,6 +94,12 @@ fn full_plan_covers_every_case() {
         "random-bytes",
         "wrong-extension",
         "damaged-frame",
+        "flac",
+        "flac-24-bit",
+        "wav",
+        "ogg",
+        "cut-off-flac",
+        "text",
     ] {
         assert!(found.contains(variant), "missing {variant}");
     }
@@ -145,7 +151,7 @@ fn same_seed_repeats_and_other_seed_differs() {
         .manifest
         .files
         .iter()
-        .filter(|f| f.variant != "empty")
+        .filter(|f| !["empty", "text"].contains(&f.variant.as_str()))
     {
         assert_ne!(shared().files[&file.path], other.files[&file.path]);
     }
@@ -184,7 +190,17 @@ fn check_labels(set: &Set) {
                 decoded.pcm.left.len() > 10 * decoded.pcm.rate as usize,
                 "{path}"
             );
-            (*path, blake3::hash(&decoded.frames))
+            // Files that keep every sample are the same if the samples are.
+            let lossless = [".flac", ".wav"].iter().any(|end| path.ends_with(end));
+            let hash = if lossless {
+                let pcm = decoded.pcm;
+                let samples = pcm.left.iter().chain(&pcm.right);
+                let bytes: Vec<u8> = samples.flat_map(|s| s.to_le_bytes()).collect();
+                blake3::hash(&bytes)
+            } else {
+                blake3::hash(&decoded.frames)
+            };
+            (*path, hash)
         })
         .collect();
     for pair in &set.manifest.pairs {

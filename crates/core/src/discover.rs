@@ -1,4 +1,4 @@
-//! Lists the MP3 files or pictures below the chosen folders.
+//! Lists the music files or pictures below the chosen folders.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -110,7 +110,9 @@ fn read_folder(
 
 fn has_kind(path: &Path, kind: Kind) -> bool {
     let extensions: &[&str] = match kind {
-        Kind::Music => &["mp3"],
+        Kind::Music => &[
+            "mp3", "flac", "m4a", "m4p", "ogg", "oga", "wav", "opus", "wma",
+        ],
         Kind::Pictures => &[
             "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "tif", "tiff", "heic",
             "heif",

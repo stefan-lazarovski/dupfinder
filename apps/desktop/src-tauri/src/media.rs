@@ -3,7 +3,11 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use dupfinder_core::{Format, music_format, to_wav};
 
 const PART: u64 = 1024 * 1024;
 /// Larger pictures get no preview.
@@ -14,13 +18,66 @@ pub struct Part {
     pub start: u64,
     /// Size of the whole file.
     pub total: u64,
+    pub kind: &'static str,
+}
+
+/// A song in a format that the window cannot play, converted to one that it can.
+struct Converted {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    wav: Arc<Vec<u8>>,
+}
+
+/// Only the last song, because each takes about 10 MB per minute.
+static CONVERTED: Mutex<Option<Converted>> = Mutex::new(None);
+
+fn convert(path: &Path, file: &File) -> io::Result<Arc<Vec<u8>>> {
+    let metadata = file.metadata()?;
+    let (size, modified) = (metadata.len(), metadata.modified().ok());
+    // Parts of the same song that are asked for meanwhile wait here for the result.
+    let mut last = CONVERTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(last) = &*last
+        && (last.path.as_path(), last.size, last.modified) == (path, size, modified)
+    {
+        return Ok(last.wav.clone());
+    }
+    *last = None;
+    let wav = Arc::new(to_wav(file).map_err(io::Error::other)?);
+    *last = Some(Converted {
+        path: path.to_owned(),
+        size,
+        modified,
+        wav: wav.clone(),
+    });
+    Ok(wav)
 }
 
 /// Reads the part that an HTTP `Range` header asks for. `None` if it starts after the end.
 pub fn read_part(path: &Path, range: Option<&str>) -> io::Result<Option<Part>> {
     let mut file = File::open(path)?;
+    let range = range.unwrap_or("bytes=0-");
+    let kind = match music_format(&file).map_err(io::Error::other)? {
+        Format::Mp3 => "audio/mpeg",
+        Format::Flac => "audio/flac",
+        Format::Wav => "audio/wav",
+        Format::Aac => "audio/mp4",
+        Format::Ogg | Format::Opus => "audio/ogg",
+        Format::Wma => "audio/x-ms-wma",
+        Format::AppleLossless => {
+            let wav = convert(path, &file)?;
+            let total = wav.len() as u64;
+            let part = parse(range, total).map(|(start, end)| Part {
+                bytes: wav[start as usize..end.min(start + PART) as usize].to_vec(),
+                start,
+                total,
+                kind: "audio/wav",
+            });
+            return Ok(part);
+        }
+    };
     let total = file.metadata()?.len();
-    let Some((start, end)) = parse(range.unwrap_or("bytes=0-"), total) else {
+    let Some((start, end)) = parse(range, total) else {
         return Ok(None);
     };
     file.seek(SeekFrom::Start(start))?;
@@ -30,6 +87,7 @@ pub fn read_part(path: &Path, range: Option<&str>) -> io::Result<Option<Part>> {
         bytes,
         start,
         total,
+        kind,
     }))
 }
 
@@ -78,6 +136,29 @@ fn parse(range: &str, total: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn converts_apple_lossless_in_parts() {
+        let pcm = xtask::synth::Song::new(xtask::synth::Rng::new(7, 0), 0.0).render();
+        let song = xtask::formats::encode(&pcm, xtask::formats::Format::Alac).unwrap();
+        let path = std::env::temp_dir().join(format!("dupfinder-{}.m4a", std::process::id()));
+        std::fs::write(&path, song).unwrap();
+        let mut joined = Vec::new();
+        loop {
+            let range = format!("bytes={}-", joined.len());
+            let Some(part) = read_part(&path, Some(&range)).unwrap() else {
+                break;
+            };
+            assert_eq!((part.start, part.kind), (joined.len() as u64, "audio/wav"));
+            assert!(part.bytes.len() as u64 <= PART);
+            joined.extend(part.bytes);
+        }
+        std::fs::remove_file(path).unwrap();
+        // The converted song has the same sound, up to the silence that the encoder adds.
+        let wav = xtask::formats::encode(&pcm, xtask::formats::Format::Wav(16)).unwrap();
+        assert!(joined.len() >= wav.len() && joined[44..wav.len()] == wav[44..]);
+    }
 
     #[test]
     fn parses_ranges() {

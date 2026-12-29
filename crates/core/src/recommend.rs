@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,8 @@ use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
+
+use dupfinder_audio::Format;
 
 use crate::Kind;
 
@@ -22,6 +24,8 @@ pub struct Details {
     pub path: PathBuf,
     pub protected: bool,
     pub modified_ns: i64,
+    /// `None` for pictures, and if unknown.
+    pub format: Option<Format>,
     /// In kbps. 0 if unknown.
     pub bitrate: u32,
     /// How many of title, artist, album and cover image the tags hold. For pictures, how many
@@ -94,12 +98,36 @@ fn has_companion(path: &Path) -> bool {
         || [".xmp", ".XMP"].into_iter().any(after)
 }
 
+/// Returns nothing if the tags of this format cannot be read.
+pub(crate) fn file_type(format: Format) -> Option<FileType> {
+    Some(match format {
+        Format::Mp3 => FileType::Mpeg,
+        Format::Flac => FileType::Flac,
+        Format::Wav => FileType::Wav,
+        Format::Aac | Format::AppleLossless => FileType::Mp4,
+        Format::Ogg => FileType::Vorbis,
+        Format::Opus => FileType::Opus,
+        Format::Wma => return None,
+    })
+}
+
 fn read_tags(path: &Path) -> Option<Details> {
-    let reader = BufReader::new(File::open(path).ok()?);
-    let file = Probe::with_file_type(reader, FileType::Mpeg)
-        .options(ParseOptions::new())
-        .read()
-        .ok()?;
+    let mut file = File::open(path).ok()?;
+    let format = dupfinder_audio::format(&file).ok()?;
+    let only_format = Details {
+        format: Some(format),
+        ..Details::default()
+    };
+    file.rewind().ok()?;
+    let tagged = file_type(format).and_then(|kind| {
+        Probe::with_file_type(BufReader::new(file), kind)
+            .options(ParseOptions::new())
+            .read()
+            .ok()
+    });
+    let Some(file) = tagged else {
+        return Some(only_format);
+    };
     let has = |test: &dyn Fn(&lofty::tag::Tag) -> bool| u32::from(file.tags().iter().any(test));
     let filled = |text: Option<Cow<str>>| {
         let text = text?.trim().to_owned();
@@ -117,7 +145,7 @@ fn read_tags(path: &Path) -> Option<Details> {
         seconds: file.properties().duration().as_secs_f64().round() as u32,
         title,
         artist,
-        ..Details::default()
+        ..only_format
     })
 }
 
@@ -146,6 +174,13 @@ fn compare(a: &Details, b: &Details, same_audio: bool) -> (Ordering, &'static st
     } else {
         b.bitrate.cmp(&a.bitrate)
     };
+    let more_data = if a.format == b.format {
+        "it has a higher bitrate"
+    } else {
+        "it is another format, with more data per second"
+    };
+    let lossless = |details: &Details| details.format.is_some_and(Format::is_lossless);
+    let uncompressed = |details: &Details| details.format == Some(Format::Wav);
     let pixels = |details: &Details| u64::from(details.width) * u64::from(details.height);
     let (pixels, size) = if same_audio || a.kind == Kind::Music {
         (Ordering::Equal, Ordering::Equal)
@@ -155,10 +190,18 @@ fn compare(a: &Details, b: &Details, same_audio: bool) -> (Ordering, &'static st
     [
         (b.protected.cmp(&a.protected), "it is in a protected folder"),
         (b.companion.cmp(&a.companion), "another file belongs to it"),
-        (bitrate, "it has a higher bitrate"),
+        (
+            lossless(b).cmp(&lossless(a)),
+            "its format keeps the full sound quality",
+        ),
+        (bitrate, more_data),
         (pixels, "it has more pixels"),
         (size, "it is a larger file"),
         (b.tags.cmp(&a.tags), more_details),
+        (
+            uncompressed(a).cmp(&uncompressed(b)),
+            "it takes up less space",
+        ),
         (
             has_copy_mark(&a.path).cmp(&has_copy_mark(&b.path)),
             "its name has no copy mark",
@@ -218,6 +261,34 @@ mod tests {
         ] {
             assert!(!has_copy_mark(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn formats_that_keep_everything_come_first() {
+        let made = |path: &str, format, bitrate| Details {
+            format: Some(format),
+            bitrate,
+            ..file(path)
+        };
+        let mp3 = made("a.mp3", Format::Mp3, 320);
+        let ogg = made("a.ogg", Format::Ogg, 160);
+        let flac = made("long name.flac", Format::Flac, 700);
+        let wav = made("a.wav", Format::Wav, 1411);
+        let tagged = Details {
+            tags: 3,
+            ..wav.clone()
+        };
+        let keep = |files: &[&Details], same| best(files, same).unwrap().path.clone();
+        assert_eq!(keep(&[&mp3, &ogg, &flac], false), flac.path);
+        assert_eq!(
+            reason(&flac, &mp3, false),
+            "its format keeps the full sound quality"
+        );
+        assert_eq!(keep(&[&ogg, &mp3], false), mp3.path);
+        assert!(!reason(&mp3, &ogg, false).contains("bitrate"));
+        // With the same sound, tags count first, and then the size.
+        assert_eq!(keep(&[&wav, &flac], true), flac.path);
+        assert_eq!(keep(&[&tagged, &flac], true), tagged.path);
     }
 
     #[test]

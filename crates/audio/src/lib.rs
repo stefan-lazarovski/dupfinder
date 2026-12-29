@@ -1,9 +1,11 @@
-//! MP3 features: a hash of the audio data, fingerprints, and their comparison.
+//! Features of music files: a hash of the audio data, fingerprints, and their comparison.
 
 mod compare;
 mod fingerprint;
+mod format;
 mod notes;
 
+use format::Container;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -15,12 +17,13 @@ use symphonia::default::formats::MpaReader;
 
 pub use compare::{Comparison, MAX_WINDOW_ERROR, compare};
 pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint, fingerprint_and_notes};
+pub use format::{Format, format, to_wav};
 pub use notes::{NOTES_VERSION, NoteComparison, Notes, compare_notes, notes};
 
 #[derive(Debug)]
 pub enum AudioError {
     Io(io::Error),
-    /// The file holds no usable MP3 audio.
+    /// The file holds no usable audio.
     Invalid(&'static str),
 }
 
@@ -41,10 +44,20 @@ impl From<io::Error> for AudioError {
     }
 }
 
-/// Hashes the MP3 frames, leaving out tags and the Xing/Info/VBRI header frame.
+/// Hashes the audio data without the tags.
 ///
-/// Equal hashes mean that every complete audio frame is the same, in the same order.
+/// Equal hashes mean that every complete audio frame is the same, in the same order. For formats
+/// that keep every sample, they mean that the samples are the same, also in different formats.
+/// Files that cannot be decoded here get a hash of the whole file.
 pub fn audio_hash(file: &File) -> Result<[u8; 32], AudioError> {
+    match format::container(file)? {
+        Container::Mpeg => mp3_hash(file),
+        container => format::hash(file, container),
+    }
+}
+
+/// Hashes the MP3 frames, leaving out tags and the Xing/Info/VBRI header frame.
+fn mp3_hash(file: &File) -> Result<[u8; 32], AudioError> {
     let (start, end) = audio_range(file)?;
     let mut reader = frames_between(file, start, end)?;
 
@@ -56,35 +69,43 @@ pub fn audio_hash(file: &File) -> Result<[u8; 32], AudioError> {
     }
     // Random data contains a few byte sequences that look like frames.
     if frame_bytes < (end - start) / 2 {
-        return Err(AudioError::Invalid("most of the file is not MP3 audio"));
+        return Err(AudioError::Invalid("most of the file is not audio"));
     }
     if frame_bytes == 0 {
-        return Err(AudioError::Invalid("no MP3 audio found"));
+        return Err(AudioError::Invalid("no audio found"));
     }
     Ok(hasher.finalize().into())
 }
 
-/// Reads the MP3 frames of a file, without its tags.
-fn open_frames(file: &File) -> Result<MpaReader<'_>, AudioError> {
-    let (start, end) = audio_range(file)?;
-    frames_between(file, start, end)
+/// Opens the audio of a file, without its tags.
+fn open(file: &File) -> Result<Box<dyn FormatReader + '_>, AudioError> {
+    match format::container(file)? {
+        Container::Mpeg => {
+            let (start, end) = audio_range(file)?;
+            Ok(Box::new(frames_between(file, start, end)?))
+        }
+        container => format::open(file, container)?.ok_or(format::UNSUPPORTED),
+    }
 }
 
 fn frames_between(file: &File, start: u64, end: u64) -> Result<MpaReader<'_>, AudioError> {
+    MpaReader::try_new(stream(file, start, end), Default::default()).map_err(convert)
+}
+
+fn stream(file: &File, start: u64, end: u64) -> MediaSourceStream<'_> {
     let window = Window {
         file,
         start,
         len: end - start,
         pos: 0,
     };
-    let stream = MediaSourceStream::new(Box::new(window), Default::default());
-    MpaReader::try_new(stream, Default::default()).map_err(convert)
+    MediaSourceStream::new(Box::new(window), Default::default())
 }
 
 fn convert(error: SymphoniaError) -> AudioError {
     match error {
         SymphoniaError::IoError(e) if e.kind() != ErrorKind::UnexpectedEof => AudioError::Io(e),
-        _ => AudioError::Invalid("no MP3 audio found"),
+        _ => AudioError::Invalid("no audio found"),
     }
 }
 
@@ -223,11 +244,16 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use xtask::formats::Format as Made;
     use xtask::synth::{Pcm, Rng};
 
     use super::*;
 
     fn hash(bytes: &[u8]) -> Result<[u8; 32], AudioError> {
+        with_file(bytes, audio_hash)
+    }
+
+    fn with_file<T>(bytes: &[u8], read: impl Fn(&File) -> T) -> T {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "dupfinder-audio-{}-{}",
@@ -236,7 +262,7 @@ mod tests {
         );
         let path = std::env::temp_dir().join(name);
         File::create_new(&path).unwrap().write_all(bytes).unwrap();
-        let result = audio_hash(&File::open(&path).unwrap());
+        let result = read(&File::open(&path).unwrap());
         std::fs::remove_file(path).unwrap();
         result
     }
@@ -325,6 +351,170 @@ mod tests {
             huge_tag,
         ] {
             assert!(matches!(hash(bytes), Err(AudioError::Invalid(_))));
+        }
+    }
+
+    /// Two seconds of noise. The length suits Apple Lossless, which works in blocks of 4096.
+    fn noise(rate: u32) -> Pcm {
+        let mut rng = Rng::new(4, 0);
+        let mut channel = || (0..81_920).map(|_| rng.between(-0.5, 0.5) as f32).collect();
+        Pcm {
+            rate,
+            left: channel(),
+            right: channel(),
+        }
+    }
+
+    fn encoded(pcm: &Pcm, format: Made) -> Vec<u8> {
+        xtask::formats::encode(pcm, format).unwrap()
+    }
+
+    #[test]
+    fn exact_formats_with_the_same_sound_have_the_same_hash() {
+        let pcm = noise(44_100);
+        let sound = |pcm: &Pcm, format| hash(&encoded(pcm, format)).unwrap();
+        let expected = sound(&pcm, Made::Flac(16));
+        assert_eq!(sound(&pcm, Made::Wav(16)), expected);
+        assert_eq!(
+            sound(&pcm, Made::Wav(24)),
+            sound(&pcm, Made::Flac(24)),
+            "24 bits"
+        );
+        if cfg!(windows) {
+            assert_eq!(sound(&pcm, Made::Alac), expected);
+        }
+
+        assert_ne!(sound(&pcm, Made::Flac(24)), expected, "other depth");
+        assert_ne!(
+            sound(&noise(48_000), Made::Flac(16)),
+            expected,
+            "other rate"
+        );
+        let mut changed = pcm.clone();
+        changed.right[50_000] += 1.0 / 32_767.0;
+        assert_ne!(sound(&changed, Made::Flac(16)), expected, "one sample");
+        assert_ne!(sound(&changed, Made::Wav(16)), expected, "one sample");
+        let mut longer = pcm.clone();
+        longer.left.push(0.0);
+        longer.right.push(0.0);
+        assert_ne!(sound(&longer, Made::Flac(16)), expected, "longer");
+    }
+
+    #[test]
+    fn converts_to_wav_for_players() {
+        let pcm = noise(44_100);
+        let wav = encoded(&pcm, Made::Wav(16));
+        assert!(with_file(&encoded(&pcm, Made::Flac(16)), to_wav).unwrap() == wav);
+        if cfg!(windows) {
+            assert!(with_file(&encoded(&pcm, Made::Alac), to_wav).unwrap() == wav);
+        }
+        assert!(with_file(b"not music", to_wav).is_err());
+    }
+
+    fn formats() -> Vec<(Made, Format)> {
+        let mut formats = vec![
+            (Made::Flac(16), Format::Flac),
+            (Made::Wav(16), Format::Wav),
+            (Made::Ogg, Format::Ogg),
+        ];
+        if cfg!(windows) {
+            formats.push((Made::Aac, Format::Aac));
+            formats.push((Made::Alac, Format::AppleLossless));
+        }
+        formats
+    }
+
+    #[test]
+    fn tags_do_not_change_the_hash_of_any_format() {
+        let pcm = noise(44_100);
+        let mut other = pcm.clone();
+        other.left[40_000..50_000].fill(0.0);
+        let fields = |title: &str| xtask::tags::Fields {
+            title: title.into(),
+            artist: "Someone".into(),
+            album: "Else".into(),
+        };
+        for (made, expected) in formats() {
+            let plain = encoded(&pcm, made);
+            let hashed = hash(&plain).unwrap();
+            for title in ["A", "A much longer title, so that everything moves"] {
+                let tagged = xtask::formats::tag(plain.clone(), made, &fields(title)).unwrap();
+                assert!(tagged != plain);
+                assert_eq!(hash(&tagged).unwrap(), hashed, "{made:?}");
+                assert_eq!(with_file(&tagged, format).unwrap(), expected);
+            }
+            assert_ne!(hash(&encoded(&other, made)).unwrap(), hashed, "{made:?}");
+        }
+        let flac = encoded(&pcm, Made::Flac(16));
+        let tagged = [id3v2(&mp3(1)), flac.clone()].concat();
+        assert_eq!(hash(&tagged).unwrap(), hash(&flac).unwrap());
+        assert_eq!(with_file(&mp3(1), format).unwrap(), Format::Mp3);
+    }
+
+    #[test]
+    fn damaged_exact_files_have_no_hash() {
+        let pcm = noise(44_100);
+        for made in [Made::Flac(16), Made::Wav(16)] {
+            let bytes = encoded(&pcm, made);
+            for end in [30, 60, bytes.len() / 2, bytes.len() - 3] {
+                let result = hash(&bytes[..end]);
+                assert!(
+                    matches!(result, Err(AudioError::Invalid(_))),
+                    "{made:?} {end}"
+                );
+            }
+        }
+        let mut flac = encoded(&pcm, Made::Flac(16));
+        let middle = flac.len() / 2;
+        flac[middle] ^= 1;
+        assert!(matches!(hash(&flac), Err(AudioError::Invalid(_))));
+    }
+
+    /// They are only compared as whole files, and have no fingerprint.
+    #[test]
+    fn unsupported_files_only_have_exact_copies() {
+        let mut opus = [b"OggS\0\x02".to_vec(), vec![0; 22], b"OpusHead".to_vec()].concat();
+        opus.extend([7; 3000]);
+        let mut wma = vec![0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11];
+        wma.extend([7; 3000]);
+        let mut files = vec![opus, wma];
+        if cfg!(windows) {
+            let mut protected = encoded(&noise(44_100), Made::Aac);
+            let at = protected.windows(4).position(|w| w == b"mp4a").unwrap();
+            protected[at..at + 4].copy_from_slice(b"drms");
+            files.push(protected);
+        }
+        for mut file in files {
+            let hashed = hash(&file).unwrap();
+            assert_eq!(hash(&file).unwrap(), hashed);
+            let print = with_file(&file, fingerprint);
+            assert!(matches!(print, Err(AudioError::Invalid(_))));
+            *file.last_mut().unwrap() ^= 1;
+            assert_ne!(hash(&file).unwrap(), hashed);
+        }
+    }
+
+    #[test]
+    fn cut_or_garbled_files_never_crash() {
+        let pcm = noise(44_100);
+        let mut rng = Rng::new(5, 0);
+        for (made, _) in formats() {
+            let bytes = encoded(&pcm, made);
+            for round in 0..40 {
+                let mut bad = bytes.clone();
+                if round % 2 == 0 {
+                    bad.truncate(rng.bits() as usize % bytes.len());
+                } else {
+                    for _ in 0..20 {
+                        let near = if round % 4 == 1 { 400 } else { bytes.len() };
+                        let at = rng.bits() as usize % near;
+                        bad[at] = rng.bits() as u8;
+                    }
+                }
+                let _ = hash(&bad);
+                let _ = with_file(&bad, fingerprint);
+                let _ = with_file(&bad, format);
+            }
         }
     }
 }

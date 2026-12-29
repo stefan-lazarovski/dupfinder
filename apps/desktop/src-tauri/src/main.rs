@@ -142,7 +142,7 @@ fn serve_music(session: &Session, request: &Request<Vec<u8>>) -> Response<Vec<u8
             let range = format!("bytes {}-{end}/{}", part.start, part.total);
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, "audio/mpeg")
+                .header(header::CONTENT_TYPE, part.kind)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_LENGTH, part.bytes.len())
                 .header(header::CONTENT_RANGE, range)

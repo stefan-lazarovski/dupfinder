@@ -50,7 +50,7 @@ pub fn wrap(audio: &[u8], fields: &Fields, tagging: Tagging) -> Result<Vec<u8>> 
 }
 
 /// Uses the concrete tag types: lofty's generic `Tag` writes fields in random order.
-fn filled<T: Accessor + Default>(fields: &Fields) -> T {
+pub(crate) fn filled<T: Accessor + Default>(fields: &Fields) -> T {
     let mut tag = T::default();
     tag.set_title(fields.title.clone());
     tag.set_artist(fields.artist.clone());

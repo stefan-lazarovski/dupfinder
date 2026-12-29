@@ -8,7 +8,7 @@ use xtask::{Result, looks, pictures, testset, tune};
 
 const USAGE: &str = "Usage:
   cargo xtask testset [--out DIR] [--seed N]
-      Generates a labelled MP3 collection. Default folder: target/testset, default seed: 1.
+      Generates a labelled music collection. Default folder: target/testset, default seed: 1.
   cargo xtask pictures DIR
       Writes the labelled test pictures to a new folder.
   cargo xtask looks DIR [SEED]

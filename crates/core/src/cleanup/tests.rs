@@ -190,8 +190,10 @@ fn cleans_and_restores_the_test_set() {
     assert_eq!(fixture.files(), before, "planning changed something");
     let changes = fixture.apply(&plan);
     assert!(changes.skipped.is_empty(), "{:?}", changes.skipped);
-    // Six extra copies with the same audio for each of the two songs.
-    assert_eq!((plan.moves.len(), changes.done.len()), (12, 12));
+    // Six extra MP3 files with the same audio for each of the two songs, three more files with the
+    // samples of a FLAC file, and one with other tags for OGG and for M4A.
+    let extra = if cfg!(windows) { 22 } else { 20 };
+    assert_eq!((plan.moves.len(), changes.done.len()), (extra, extra));
     assert_eq!(plan.suggestions.len(), 2);
 
     let moved: HashSet<&PathBuf> = changes.done.iter().collect();
@@ -213,6 +215,14 @@ fn cleans_and_restores_the_test_set() {
             "id3v1",
             "ape",
             "artwork",
+            "flac",
+            "flac-tags",
+            "wav",
+            "wav-tags",
+            "ogg",
+            "ogg-tags",
+            "aac",
+            "aac-tags",
         ];
         assert!(exact.contains(&file.variant.as_str()), "{name} was moved");
     }
@@ -223,7 +233,7 @@ fn cleans_and_restores_the_test_set() {
     }
     // Nothing is left to do, and scans do not look into the quarantine.
     assert!(fixture.plan(&[]).moves.is_empty());
-    assert_eq!(fixture.scan().files, report.files - 12);
+    assert_eq!(fixture.scan().files, report.files - extra);
 
     let restored = fixture.restore_all();
     assert!(restored.skipped.is_empty(), "{:?}", restored.skipped);

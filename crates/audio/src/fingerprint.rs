@@ -4,10 +4,10 @@ use std::fs::File;
 
 use rusty_chromaprint::{Configuration, Fingerprinter};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatReader, TrackType};
+use symphonia::core::formats::TrackType;
 
 use crate::notes::{LowSong, Notes};
-use crate::{AudioError, convert, open_frames};
+use crate::{AudioError, convert, format, open};
 
 /// Raise this when fingerprints are calculated differently.
 pub const FINGERPRINT_VERSION: u32 = 1;
@@ -56,22 +56,30 @@ pub fn decode(
     file: &File,
     mut handle: impl FnMut(&[f32], u32) -> Result<(), AudioError>,
 ) -> Result<(), AudioError> {
-    let mut reader = open_frames(file)?;
-    let mut decoder = reader
+    let mut reader = open(file)?;
+    let track = reader
         .default_track(TrackType::Audio)
-        .and_then(|track| track.codec_params.as_ref()?.audio())
+        .ok_or(format::UNSUPPORTED)?;
+    let id = track.id;
+    let mut decoder = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
         .and_then(|params| {
             symphonia::default::get_codecs()
                 .make_audio_decoder(params, &Default::default())
                 .ok()
         })
-        .ok_or(AudioError::Invalid("the audio format is not supported"))?;
+        .ok_or(format::UNSUPPORTED)?;
 
     let mut song_rate = None;
     let mut samples: Vec<f32> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
     let (mut good, mut bad) = (0u32, 0u32);
     while let Some(packet) = reader.next_packet().map_err(convert)? {
+        if packet.track_id != id {
+            continue;
+        }
         let audio = match decoder.decode(&packet) {
             Ok(audio) => audio,
             // Players skip damaged frames too.

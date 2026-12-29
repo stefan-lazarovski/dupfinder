@@ -263,10 +263,18 @@ fn check_test_set(config: Config) {
         .iter()
         .map(|p| (p.path.clone(), p.kind))
         .collect();
-    let wanted = [
-        (full("Broken/empty.mp3"), ProblemKind::Empty),
-        (full("Broken/random.mp3"), ProblemKind::Invalid),
+    let broken = |name: &str, kind| (full(&format!("Broken/{name}")), kind);
+    let mut wanted = vec![
+        broken("empty.mp3", ProblemKind::Empty),
+        broken("random.mp3", ProblemKind::Invalid),
+        broken("text.flac", ProblemKind::Invalid),
+        broken("track01_cut-off-flac.flac", ProblemKind::Invalid),
+        broken("track01_cut-off-ogg.ogg", ProblemKind::Invalid),
+        broken("track01_cut-off-wav.wav", ProblemKind::Invalid),
     ];
+    if cfg!(windows) {
+        wanted.push(broken("track01_cut-off-aac.m4a", ProblemKind::Undecodable));
+    }
     assert_eq!(problems, wanted);
 
     let again = dir.scan();
@@ -633,6 +641,25 @@ fn pictures_follow_the_labels() {
     let reported: BTreeSet<_> = unusable.map(|p| p.path.clone()).collect();
     assert_eq!(reported, bad);
     assert_eq!(dir.scan_pictures().files_read, 0);
+}
+
+/// Earlier versions only knew MP3, so they rejected other formats with the wrong name.
+#[test]
+fn files_rejected_by_earlier_versions_are_read_again() {
+    let dir = TempDir::new();
+    let pcm = Song::new(Rng::new(3, 0), 0.0).render();
+    let flac = xtask::formats::encode(&pcm, xtask::formats::Format::Flac(16)).unwrap();
+    dir.write("wrong name.mp3", &flac);
+    dir.write("a.flac", &flac);
+    dir.write("text.mp3", b"This is not music.");
+    dir.scan();
+    let old = rusqlite::Connection::open(dir.0.join("data/library.db")).unwrap();
+    old.execute_batch("UPDATE files SET audio_hash = NULL, invalid = 'no MP3 audio found';")
+        .unwrap();
+    drop(old);
+    let report = dir.scan();
+    assert_eq!((report.files_read, report.groups.len()), (3, 1));
+    assert_eq!(dir.scan().files_read, 0);
 }
 
 #[test]

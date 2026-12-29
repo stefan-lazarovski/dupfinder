@@ -15,12 +15,13 @@ use dupfinder_core::{Database, Kind, Options, Outcome, Progress, cleanup, displa
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Finds duplicate MP3 files, also at other bitrates, and duplicate pictures.
+const USAGE: &str =
+    "Finds duplicate music files, also in other formats and bitrates, and duplicate pictures.
 
 Usage: dupfinder <command> [--db FILE]
 
   scan FOLDER...            Find duplicates. Never changes your files.
-      --pictures            Look for pictures instead of MP3 files
+      --pictures            Look for pictures instead of music
       --fast                Skip Likely and Possible matches, which need decoding
       --json                Print the result as JSON
       --rehash              Read every file again instead of reusing stored results

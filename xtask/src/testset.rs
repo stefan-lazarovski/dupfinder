@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::formats::{self, Format};
 use crate::mp3::{self, Encoding};
 use crate::synth::{Pcm, Rng, Song};
 use crate::tags::{self, Fields, Tagging};
@@ -109,6 +110,7 @@ enum Audio {
     Reencode,
     /// Another version of the song.
     Version(Box<Song>),
+    Format(Format),
 }
 
 struct PlannedFile {
@@ -116,6 +118,8 @@ struct PlannedFile {
     variant: &'static str,
     /// Match level against the reference file.
     level: Level,
+    /// Files of a song with the same name here hold exactly the same audio.
+    same_audio: Option<&'static str>,
     audio: Audio,
     fields: Fields,
     tagging: Tagging,
@@ -186,6 +190,7 @@ pub fn plan(config: &Config) -> Plan {
                     path: format!("Unsorted/{variant}/{title}.mp3"),
                     variant,
                     level: Level::Identical,
+                    same_audio: None,
                     audio: Audio::Reference,
                     fields,
                     tagging: ID3V2,
@@ -201,6 +206,7 @@ pub fn plan(config: &Config) -> Plan {
             path: format!("Unsorted/same-title/{title} ({label}).mp3"),
             variant: "same-title",
             level: Level::Identical,
+            same_audio: None,
             audio: Audio::Reference,
             fields: Fields {
                 title: format!("{title} ({label})"),
@@ -239,6 +245,11 @@ pub fn plan(config: &Config) -> Plan {
     let junk = vec![
         ("Broken/empty.mp3", "empty", Vec::new()),
         ("Broken/random.mp3", "random-bytes", random),
+        (
+            "Broken/text.flac",
+            "text",
+            b"This is not music.\n".repeat(99),
+        ),
     ];
 
     let audio_files = songs.iter().flat_map(|song| {
@@ -278,7 +289,10 @@ fn lookalike(original: &str, song: Song, file: PlannedFile) -> PlannedSong {
 
 fn same_song_pair(a: &PlannedFile, b: &PlannedFile) -> Pair {
     // Levels are relative to the reference file, so the weaker of the two applies.
-    let expected = a.level.max(b.level);
+    let mut expected = a.level.max(b.level);
+    if a.same_audio.is_some() && a.same_audio == b.same_audio {
+        expected = Level::SameAudio;
+    }
     let both_other_versions = a.level == Level::Possible && b.level == Level::Possible;
     // A new performance or arrangement may differ too much to be found.
     let optional = |file: &PlannedFile| file.bad || ["live", "remix"].contains(&file.variant);
@@ -304,6 +318,7 @@ fn song_files(
         path,
         variant,
         level,
+        same_audio: None,
         audio,
         fields: fields.clone(),
         tagging: ID3V2,
@@ -375,6 +390,8 @@ fn song_files(
         version("live", "Live", song.live()),
         version("remix", "Club Remix", song.remix(remix_rng)),
     ];
+
+    files.extend(other_formats(config, index, fields));
 
     if index < config.detailed {
         // Long enough to pass 260 characters below any output folder.
@@ -454,6 +471,62 @@ fn song_files(
     files
 }
 
+/// The song in formats other than MP3, made from the studio recording.
+fn other_formats(config: &Config, index: usize, fields: &Fields) -> Vec<PlannedFile> {
+    let detailed = index < config.detailed;
+    let mut files = Vec::new();
+    let mut add = |variant, same_audio, format, folder: &str, extension: &str| {
+        files.push(PlannedFile {
+            path: format!("{folder}/track{:02}_{variant}.{extension}", index + 1),
+            variant,
+            level: Level::Likely,
+            same_audio,
+            audio: Audio::Format(format),
+            fields: fields.clone(),
+            tagging: ID3V2,
+            damage: None,
+            bad: false,
+        });
+    };
+    let lossless = Some("lossless");
+    add("flac", lossless, Format::Flac(16), "Lossless", "flac");
+    add("ogg", Some("ogg"), Format::Ogg, "Downloads", "ogg");
+    if cfg!(windows) {
+        add("aac", Some("aac"), Format::Aac, "Phone", "m4a");
+    }
+    if detailed {
+        add("wav", lossless, Format::Wav(16), "Lossless", "wav");
+        add("flac-24-bit", None, Format::Flac(24), "Lossless", "flac");
+        add("flac-tags", lossless, Format::Flac(16), "Old", "flac");
+        add("wav-tags", lossless, Format::Wav(16), "Old", "wav");
+        add("ogg-tags", Some("ogg"), Format::Ogg, "Old", "ogg");
+        if cfg!(windows) {
+            // Not the same audio as the FLAC file, as the encoder adds silence to the end.
+            add("alac", None, Format::Alac, "Phone", "m4a");
+            add("aac-tags", Some("aac"), Format::Aac, "Old", "m4a");
+        }
+    }
+    if index == 0 {
+        add("cut-off-flac", None, Format::Flac(16), "Broken", "flac");
+        add("cut-off-wav", None, Format::Wav(16), "Broken", "wav");
+        add("cut-off-ogg", None, Format::Ogg, "Broken", "ogg");
+        if cfg!(windows) {
+            add("cut-off-aac", None, Format::Aac, "Broken", "m4a");
+        }
+    }
+    for file in &mut files {
+        if file.variant.starts_with("cut-off") {
+            file.level = Level::Possible;
+            file.damage = Some(Damage::Truncate);
+            file.bad = true;
+        }
+        if file.variant.ends_with("-tags") {
+            file.fields.album = "Greatest Hits, Volume 2".into();
+        }
+    }
+    files
+}
+
 /// Writes the test set to `out`, replacing one made by an earlier run.
 pub fn generate(out: &Path, config: Config) -> Result<Manifest> {
     // Only absolute paths may exceed 260 characters on Windows.
@@ -490,8 +563,12 @@ fn write_song(out: &Path, planned: &PlannedSong) -> Result<()> {
                 mp3::encode(&decoded.pcm, Encoding::cbr(Bitrate::Kbps192))?
             }
             Audio::Version(song) => mp3::encode(&song.render(), REFERENCE)?,
+            Audio::Format(format) => formats::encode(&studio, *format)?,
         };
-        let mut bytes = tags::wrap(&audio, &file.fields, file.tagging)?;
+        let mut bytes = match file.audio {
+            Audio::Format(format) => formats::tag(audio, format, &file.fields)?,
+            _ => tags::wrap(&audio, &file.fields, file.tagging)?,
+        };
         let middle = bytes.len() / 2;
         match file.damage {
             Some(Damage::Truncate) => bytes.truncate(middle),

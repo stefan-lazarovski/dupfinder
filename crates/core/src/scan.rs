@@ -52,7 +52,7 @@ pub struct Report {
     pub kind: Kind,
     /// The scanned folders, without any that lie inside another one.
     pub folders: Vec<PathBuf>,
-    /// MP3 files or pictures found, without the ones that are only online.
+    /// Music files or pictures found, without the ones that are only online.
     pub files: usize,
     /// How many of them were read. The rest had stored hashes.
     pub files_read: usize,
@@ -641,7 +641,7 @@ fn read_notes(set: &AudioSet, entries: &HashMap<PathBuf, Entry>) -> Result<Store
         Ok(Ok(notes)) => Ok(Ok(notes)),
         Ok(Err(AudioError::Io(e))) => Err(unreadable(e)),
         Ok(Err(e @ AudioError::Invalid(_))) => Ok(Err(e.to_string())),
-        Err(_) => Ok(Err("the MP3 decoder failed on this file".to_owned())),
+        Err(_) => Ok(Err("the decoder failed on this file".to_owned())),
     }
 }
 
@@ -727,7 +727,7 @@ fn listen(
                 continue;
             }
             Some(Ok(Err(e @ AudioError::Invalid(_)))) => Err(e.to_string()),
-            Some(Err(_)) => Err("the MP3 decoder failed on this file".to_owned()),
+            Some(Err(_)) => Err("the decoder failed on this file".to_owned()),
         };
         result.fingerprint = Some((set.audio_hash, fingerprint));
     }

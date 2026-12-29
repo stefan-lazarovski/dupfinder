@@ -28,6 +28,8 @@ pub struct FileRow {
     pub name: String,
     pub folder: String,
     pub size: u64,
+    /// Such as "FLAC". `None` for pictures.
+    pub format: Option<&'static str>,
     pub bitrate: u32,
     pub seconds: u32,
     pub title: Option<String>,
@@ -229,6 +231,7 @@ impl Builder<'_> {
             name: name(path),
             folder: path.parent().map(display_path).unwrap_or_default(),
             size,
+            format: details.and_then(|d| d.format).map(|format| format.name()),
             bitrate: details.map_or(0, |d| d.bitrate),
             seconds: details.map_or(0, |d| d.seconds),
             title: details.and_then(|d| d.title.clone()),

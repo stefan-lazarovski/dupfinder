@@ -119,17 +119,18 @@ fn an_unticked_file_never_moves() {
     let (fixture, results) = Fixture::new();
     let before = fixture.files();
     let mut chosen = suggested(&results);
-    assert_eq!(chosen.len(), 12);
+    assert_eq!(chosen.len(), if cfg!(windows) { 22 } else { 20 });
     let unticked = fixture.session.file(chosen.remove(0)).unwrap();
+    let count = chosen.len();
 
     let checked = fixture.session.check(&chosen).unwrap();
     assert_eq!(
         (checked.files, checked.likely, checked.skipped.len()),
-        (11, 0, 0)
+        (count, 0, 0)
     );
     assert_eq!(fixture.files(), before, "checking changed something");
     let done = fixture.session.clean(&|_| {}).unwrap();
-    assert_eq!((done.files, done.skipped.len()), (11, 0));
+    assert_eq!((done.files, done.skipped.len()), (count, 0));
     assert!(unticked.exists());
     // A confirmation counts once.
     assert!(fixture.session.clean(&|_| {}).is_err());
@@ -139,7 +140,7 @@ fn an_unticked_file_never_moves() {
     assert_eq!(suggested(&after).len(), 1);
 
     let done = fixture.session.restore(&fixture.quarantine_ids()).unwrap();
-    assert_eq!((done.files, done.skipped.len()), (11, 0));
+    assert_eq!((done.files, done.skipped.len()), (count, 0));
     assert_eq!(fixture.files(), before);
     let restored = fixture.session.results().unwrap().unwrap();
     assert_eq!(files(&restored).count(), files(&results).count());

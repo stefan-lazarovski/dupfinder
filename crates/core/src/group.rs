@@ -49,7 +49,9 @@ impl Level {
                 "the picture is the same, only its camera details or captions differ"
             }
             Self::Identical => "the files have the same contents",
-            Self::SameAudio => "the MP3 audio data is the same, only tags or headers differ",
+            Self::SameAudio => {
+                "the sound data is the same, only tags, headers or a lossless format differ"
+            }
             Self::Likely if kind == Kind::Pictures => {
                 "the pictures look the same, but their data differs"
             }
