@@ -453,7 +453,7 @@ fn similar_names(sets: &[AudioSet], songs: &Songs, matches: &[Match]) -> Vec<Sim
 fn melody_match(sets: &[AudioSet], pair: &SimilarNames, found: &NoteComparison) -> SoundMatch {
     let share = (found.aligned * 100.0).floor();
     let mut reason = format!(
-        "the melody is the same in {share}% of the shorter song, and both are called \"{}\"",
+        "the melody is the same in {share}% of the shorter song, and both names contain \"{}\"",
         pair.title
     );
     if let Some(speed) = found.speed {

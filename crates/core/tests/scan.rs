@@ -186,8 +186,25 @@ fn check_labels(
         }
         labels.insert(key, label);
     }
+    let songs: HashMap<PathBuf, &str> = manifest
+        .files
+        .iter()
+        .filter_map(|file| Some((full(&file.path), file.song.as_deref()?)))
+        .collect();
+    // Another song with the same title, chords and tempo. Its melody is no further away than that
+    // of a real remix, so it may be Possible, but never more.
+    let is_namesake = |a: &PathBuf, b: &PathBuf| {
+        let (Some(a), Some(b)) = (songs.get(a), songs.get(b)) else {
+            return false;
+        };
+        b.strip_prefix(a) == Some("-same-chords")
+    };
     for (pair, level) in found {
         let label = labels.get(pair);
+        let (a, b) = pair;
+        if *level == Level::Possible && (is_namesake(a, b) || is_namesake(b, a)) {
+            continue;
+        }
         assert!(
             label.is_some_and(|label| level >= label),
             "{pair:?} is {level:?}, but its label is {label:?}"
@@ -529,6 +546,9 @@ fn songs_with_the_same_name_need_the_same_melody() {
     let remix = encode(&song.remix(Rng::new(1, 1)));
     let named = dir.write("some song (Remix).mp3", &remix);
     dir.write("Unknown 7.mp3", &encode(&song.live()));
+    // The name is all that keeps this one apart.
+    let same_chords = song.other_with_same_chords(Rng::new(3, 0));
+    dir.write("Unknown 8.mp3", &encode(&same_chords));
     let other = Song::new(Rng::new(2, 0), 40.0);
     dir.write("Some Song (Live).mp3", &encode(&other));
 
@@ -540,7 +560,7 @@ fn songs_with_the_same_name_need_the_same_melody() {
     assert_eq!((&found.a, &found.b), (&original, &named));
     assert_eq!(found.level, Level::Possible);
     assert!(
-        found.reason.contains("both are called \"some song\""),
+        found.reason.contains("both names contain \"some song\""),
         "{}",
         found.reason
     );

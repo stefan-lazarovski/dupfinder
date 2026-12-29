@@ -18,8 +18,8 @@ const MAX_OFFSETS: usize = 4;
 /// Alignments closer than this are treated as the same one.
 const OFFSET_SPREAD: i32 = 2;
 
-// Chosen with `cargo xtask tune` on seeds 1-5 and 98 real songs. Provisional: more real songs
-// could still move them.
+// Chosen with `cargo xtask tune` on seeds 1-5 and 98 real songs. 359 more real songs, mostly
+// remixes, gave no wrong match. The Likely limits are provisional: those songs had no such copies.
 /// Copies differed in up to 1.8 bits (real) and 0.7 bits (generated).
 const LIKELY_ERROR: f32 = 3.0;
 /// Generated edits differed in up to 4.5 bits. A real remix differed in 5.3, and generated
@@ -32,12 +32,14 @@ const LIKELY_COVERAGE: f32 = 0.95;
 /// Unrelated songs shared up to 8% of the shorter one, radio edits at least 77%.
 const POSSIBLE_SHARE: f32 = 0.3;
 
-// For songs with similar names that were compared by their notes.
-/// Unrelated real songs could be aligned for up to 30%, a real remix for 87%.
-const NOTES_ALIGNED: f32 = 0.6;
-/// Tells songs with the same chords apart, which reached 0.69. Most generated remixes have more
-/// than 0.75, but a real one had 0.65 and is missed.
-const NOTES_MELODY: f32 = 0.73;
+// For songs with similar names that were compared by their notes. Checked on 69,000 pairs of real
+// songs: different songs never reached both limits. The closest had 0.51 and 0.43. Generated songs
+// with the same title were aligned for up to 46%.
+// Provisional: few of the different songs had similar names.
+const NOTES_ALIGNED: f32 = 0.54;
+/// Generated songs with the same chords reach 0.69, so only their names tell them apart. A higher
+/// limit missed most real remixes.
+const NOTES_MELODY: f32 = 0.5;
 
 /// Whether the notes of two songs support a Possible match.
 pub fn notes_match(found: &NoteComparison) -> bool {

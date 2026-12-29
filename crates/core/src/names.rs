@@ -11,7 +11,7 @@ const MAX_SONGS: usize = 40;
 const MAX_PARTNERS: usize = 3;
 
 /// Words that say nothing about which song it is.
-const NOISE: [&str; 20] = [
+const NOISE: [&str; 21] = [
     "album",
     "audio",
     "com",
@@ -29,9 +29,15 @@ const NOISE: [&str; 20] = [
     "official",
     "original",
     "track",
+    "unknown",
     "version",
     "video",
     "www",
+];
+
+/// Ends of website names, which download sites add to file names.
+const SITES: [&str; 9] = [
+    ".cc", ".com", ".fm", ".info", ".me", ".net", ".org", ".ru", ".vip",
 ];
 
 /// What a song is called.
@@ -85,7 +91,12 @@ pub fn similar(songs: &[Names]) -> BTreeMap<(usize, usize), String> {
             }
             for other in same.into_iter().filter(|&other| other != song) {
                 let pair = (song.min(other), song.max(other));
-                pairs.entry(pair).or_insert_with(|| title.join(" "));
+                // The longest shared text is rarely the artist.
+                let shared = title.join(" ");
+                let known: &mut String = pairs.entry(pair).or_default();
+                if shared.len() > known.len() {
+                    *known = shared;
+                }
             }
         }
     }
@@ -110,6 +121,12 @@ fn artists(songs: &[Names]) -> HashSet<Vec<String>> {
 fn words(text: &str) -> impl Iterator<Item = String> {
     // "Don't" and "Dont" are the same word.
     let text = text.to_lowercase().replace(['\'', '’', '`'], "");
+    let is_site = |word: &&str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        SITES.iter().any(|end| word.ends_with(end))
+    };
+    let kept: Vec<&str> = text.split_whitespace().filter(|w| !is_site(w)).collect();
+    let text = kept.join(" ");
     let words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -203,9 +220,18 @@ mod tests {
             ("Song Title feat. Guest", "Song Title (Club Remix) - Other"),
             ("夜の電車", "青い灯台 - 夜の電車 (Live)"),
             ("1080", "1080 (remix)"),
+            ("Some Song", "Artist - Some Song (Remix) my-free-mp3s.com "),
+            ("ARTIST - SOME SONG MYFREEMP3.VIP", "Some Song [VK.COM]"),
         ] {
             assert_eq!(found(&[a, b]), [(0, 1)], "{a} / {b}");
         }
+    }
+
+    #[test]
+    fn names_the_title_and_not_the_artist() {
+        let names = ["Duo - Some Song (Remix)", "Duo - Some Song"];
+        let pairs = similar(&names.map(file));
+        assert_eq!(pairs[&(0, 1)], "some song");
     }
 
     #[test]
@@ -213,6 +239,7 @@ mod tests {
         for (a, b) in [
             ("Pain - Hollywood", "Monster - Skillet"),
             ("Track 01", "Track 02"),
+            ("Unknown 7", "Unknown 8"),
             ("01", "01 (live)"),
             ("Hello World", "Hello"),
             ("Official Video", "Official Music Video"),
