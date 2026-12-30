@@ -18,7 +18,7 @@ use symphonia::default::formats::MpaReader;
 
 pub use compare::{Comparison, MAX_WINDOW_ERROR, compare};
 pub use fingerprint::{FINGERPRINT_VERSION, ITEM_SECS, fingerprint, fingerprint_and_notes};
-pub use format::{Format, format, to_wav};
+pub use format::{Format, format, part_to_wav, to_wav};
 pub use notes::{NOTES_VERSION, NoteComparison, Notes, compare_notes, notes};
 pub use remains::{Remains, remains};
 
@@ -431,6 +431,46 @@ mod tests {
             assert!(with_file(&encoded(&pcm, Made::Alac), to_wav).unwrap() == wav);
         }
         assert!(with_file(b"not music", to_wav).is_err());
+    }
+
+    #[test]
+    fn plays_only_the_music_of_a_broken_song() {
+        let song = mp3(1);
+        let whole = with_file(&song, part_to_wav).unwrap();
+        // Two seconds in 16 bits stereo.
+        assert!(whole.len().abs_diff(44 + 2 * 44_100 * 4) < 20_000);
+        let zeros = [0; 100_000];
+        let (first, second) = song.split_at(417 * 30);
+        let broken = [&zeros[..], first, &zeros, second, &zeros].concat();
+        let part = with_file(&broken, part_to_wav).unwrap();
+        // LAME says how much silence to cut off, which only works if nothing is missing.
+        assert!(
+            part.len().abs_diff(whole.len()) < 30_000,
+            "{} {}",
+            part.len(),
+            whole.len()
+        );
+        let loud = |wav: &[u8]| wav[44..20_000].iter().any(|&byte| byte != 0);
+        assert!(loud(&part));
+        let unknown = xtask::mp3::claim_no_frames(song).unwrap();
+        assert!(with_file(&unknown, part_to_wav).unwrap().len() >= whole.len());
+        for nothing in [&b"not music"[..], &zeros, &[]] {
+            assert!(with_file(nothing, part_to_wav).is_err());
+        }
+    }
+
+    #[test]
+    fn mp2_is_told_apart_from_mp3() {
+        // Silent frames: 256 kbit/s, 44100 Hz, stereo.
+        let mut frame = vec![0xFF, 0xFD, 0xC0, 0x04];
+        frame.resize(835, 0);
+        let song = [id3v2(b"x"), frame.repeat(100)].concat();
+        assert_eq!(with_file(&song, format).unwrap(), Format::Mp2);
+        let wav = with_file(&song, to_wav).unwrap();
+        assert_eq!(wav.len(), 44 + 100 * 1152 * 4);
+        let mp3 = mp3(1);
+        assert_eq!(with_file(&mp3, format).unwrap(), Format::Mp3);
+        assert!(with_file(&mp3, to_wav).is_ok());
     }
 
     fn formats() -> Vec<(Made, Format)> {

@@ -2,12 +2,12 @@
   import type { Skipped } from './api'
   import { count } from './format'
 
-  let { skipped, title = 'left alone' }: { skipped: Skipped[]; title?: string } = $props()
+  let { skipped }: { skipped: Skipped[] } = $props()
   const LIMIT = 200
 </script>
 
 {#if skipped.length > 0}
-  <p>{count(skipped.length, 'file')} {title}:</p>
+  <p>{count(skipped.length, 'file')} left alone:</p>
   <ul class="list">
     {#each skipped.slice(0, LIMIT) as { path, reason }}
       <li>

@@ -281,6 +281,7 @@ fn broken_files_move_from_the_problems() {
         let row = rows.find(|row| row.path.ends_with("part.mp3")).unwrap();
         assert!(!row.suggested && row.detail.contains("of music left"));
         row.id
+            .filter(|_| row.removable && row.playable && row.seconds > 0)
     };
     let id = part(&results).unwrap();
 
@@ -311,13 +312,72 @@ fn broken_files_move_from_the_problems() {
     session.protect(&[fixture.root.join("music")]).unwrap();
     let guarded = session.results().unwrap().unwrap();
     assert_eq!(guarded.problems.len(), results.problems.len());
-    assert!(guarded.problems.iter().all(|row| row.id.is_none()));
+    assert!(
+        guarded
+            .problems
+            .iter()
+            .all(|row| row.id.is_some() && !row.removable)
+    );
     assert_eq!(session.check_broken(&suggestions).unwrap().files, 0);
     assert_eq!(fixture.files(), before);
 
     // Without results on the screen there is nothing to confirm.
     session.set_kind("pictures").unwrap();
     assert!(session.check_broken(&suggestions).is_err());
+}
+
+#[test]
+fn problems_can_be_played_if_there_is_something_to_hear() {
+    let (fixture, results) = Fixture::new();
+    let session = &fixture.session;
+    let music = fixture.root.join("music");
+    let song = files(&results).find(|file| file.name.ends_with(".mp3"));
+    let song = fs::read(session.file(song.unwrap().id).unwrap()).unwrap();
+    let part = [&vec![0; 2 * song.len()][..], &song].concat();
+    fs::write(music.join("part.mp3"), part).unwrap();
+    let mut wma = vec![0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11];
+    wma.extend([7; 3000]);
+    fs::write(music.join("song.wma"), wma).unwrap();
+    let before = fixture.files();
+
+    let results = session.scan(&|_| {}).unwrap().unwrap();
+    let row = |name: &str| {
+        let mut rows = results.problems.iter();
+        rows.find(|row| row.path.ends_with(name)).unwrap()
+    };
+    assert!(results.problems.iter().all(|row| row.id.is_some()));
+    for silent in ["empty.mp3", "page.mp3", "zeros.mp3", "tag.mp3"] {
+        assert!(row(silent).removable && !row(silent).playable, "{silent}");
+    }
+    assert!(!row("song.wma").playable && !row("song.wma").removable);
+    assert!(row("cut-off-flac.flac").playable && !row("cut-off-flac.flac").removable);
+    assert!(row("part.mp3").playable);
+
+    // The player gets a song that starts at once and is as long as the music.
+    let path = session.file(row("part.mp3").id.unwrap()).unwrap();
+    assert!(session.has_part_of_song(&path));
+    let wav = media::read_part(&path, None, true).unwrap().unwrap();
+    assert_eq!((wav.kind, &wav.bytes[..4]), ("audio/wav", &b"RIFF"[..]));
+    let seconds = wav.total / (4 * 44_100);
+    assert!(seconds.abs_diff(row("part.mp3").seconds.into()) <= 1);
+    let whole = session.file(files(&results).next().unwrap().id).unwrap();
+    assert!(!session.has_part_of_song(&whole));
+
+    // An id is not a permission to move the file.
+    let others = results.problems.iter().filter(|row| !row.removable);
+    let others: Vec<usize> = others.map(|row| row.id.unwrap()).collect();
+    assert_eq!(session.check_broken(&others).unwrap().files, 0);
+    session.clean(&|_| {}).unwrap();
+    assert_eq!(fixture.files(), before);
+
+    // A file that is gone has no buttons.
+    fs::remove_file(music.join("song.wma")).unwrap();
+    let after = session.results().unwrap().unwrap();
+    let gone = after
+        .problems
+        .iter()
+        .find(|row| row.path.ends_with("song.wma"));
+    assert!(gone.is_none_or(|row| row.id.is_none() && !row.playable));
 }
 
 #[test]
@@ -388,7 +448,9 @@ fn serves_whole_files_in_parts() {
     let mut read = Vec::new();
     while read.len() < whole.len() {
         let range = format!("bytes={}-", read.len());
-        let part = media::read_part(&path, Some(&range)).unwrap().unwrap();
+        let part = media::read_part(&path, Some(&range), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (part.start, part.total),
             (read.len() as u64, whole.len() as u64)
@@ -397,5 +459,9 @@ fn serves_whole_files_in_parts() {
     }
     assert!(read == whole);
     let after = format!("bytes={}-", whole.len());
-    assert!(media::read_part(&path, Some(&after)).unwrap().is_none());
+    assert!(
+        media::read_part(&path, Some(&after), false)
+            .unwrap()
+            .is_none()
+    );
 }

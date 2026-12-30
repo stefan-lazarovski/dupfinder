@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use dupfinder_core::{Format, music_format, to_wav};
+use dupfinder_core::{Format, music_format, part_to_wav, to_wav};
 
 const PART: u64 = 1024 * 1024;
 /// Larger pictures get no preview.
@@ -32,7 +32,7 @@ struct Converted {
 /// Only the last song, because each takes about 10 MB per minute.
 static CONVERTED: Mutex<Option<Converted>> = Mutex::new(None);
 
-fn convert(path: &Path, file: &File) -> io::Result<Arc<Vec<u8>>> {
+fn convert(path: &Path, file: &File, broken: bool) -> io::Result<Arc<Vec<u8>>> {
     let metadata = file.metadata()?;
     let (size, modified) = (metadata.len(), metadata.modified().ok());
     // Parts of the same song that are asked for meanwhile wait here for the result.
@@ -43,7 +43,8 @@ fn convert(path: &Path, file: &File) -> io::Result<Arc<Vec<u8>>> {
         return Ok(last.wav.clone());
     }
     *last = None;
-    let wav = Arc::new(to_wav(file).map_err(io::Error::other)?);
+    let wav = if broken { part_to_wav } else { to_wav }(file);
+    let wav = Arc::new(wav.map_err(io::Error::other)?);
     *last = Some(Converted {
         path: path.to_owned(),
         size,
@@ -54,27 +55,20 @@ fn convert(path: &Path, file: &File) -> io::Result<Arc<Vec<u8>>> {
 }
 
 /// Reads the part that an HTTP `Range` header asks for. `None` if it starts after the end.
-pub fn read_part(path: &Path, range: Option<&str>) -> io::Result<Option<Part>> {
+/// Of a `broken` file, only the music is returned.
+pub fn read_part(path: &Path, range: Option<&str>, broken: bool) -> io::Result<Option<Part>> {
     let mut file = File::open(path)?;
     let range = range.unwrap_or("bytes=0-");
-    let kind = match music_format(&file).map_err(io::Error::other)? {
+    let format = music_format(&file).map_err(io::Error::other)?;
+    let kind = match format {
+        _ if broken => return read_converted(path, &file, range, broken),
         Format::Mp3 => "audio/mpeg",
         Format::Flac => "audio/flac",
         Format::Wav => "audio/wav",
         Format::Aac => "audio/mp4",
         Format::Ogg | Format::Opus => "audio/ogg",
         Format::Wma => "audio/x-ms-wma",
-        Format::AppleLossless => {
-            let wav = convert(path, &file)?;
-            let total = wav.len() as u64;
-            let part = parse(range, total).map(|(start, end)| Part {
-                bytes: wav[start as usize..end.min(start + PART) as usize].to_vec(),
-                start,
-                total,
-                kind: "audio/wav",
-            });
-            return Ok(part);
-        }
+        Format::AppleLossless | Format::Mp2 => return read_converted(path, &file, range, broken),
     };
     let total = file.metadata()?.len();
     let Some((start, end)) = parse(range, total) else {
@@ -88,6 +82,17 @@ pub fn read_part(path: &Path, range: Option<&str>) -> io::Result<Option<Part>> {
         start,
         total,
         kind,
+    }))
+}
+
+fn read_converted(path: &Path, file: &File, range: &str, broken: bool) -> io::Result<Option<Part>> {
+    let wav = convert(path, file, broken)?;
+    let total = wav.len() as u64;
+    Ok(parse(range, total).map(|(start, end)| Part {
+        bytes: wav[start as usize..end.min(start + PART) as usize].to_vec(),
+        start,
+        total,
+        kind: "audio/wav",
     }))
 }
 
@@ -147,7 +152,7 @@ mod tests {
         let mut joined = Vec::new();
         loop {
             let range = format!("bytes={}-", joined.len());
-            let Some(part) = read_part(&path, Some(&range)).unwrap() else {
+            let Some(part) = read_part(&path, Some(&range), false).unwrap() else {
                 break;
             };
             assert_eq!((part.start, part.kind), (joined.len() as u64, "audio/wav"));

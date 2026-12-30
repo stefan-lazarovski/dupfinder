@@ -103,7 +103,7 @@ fn has_companion(path: &Path) -> bool {
 /// Returns nothing if the tags of this format cannot be read.
 pub(crate) fn file_type(format: Format) -> Option<FileType> {
     Some(match format {
-        Format::Mp3 => FileType::Mpeg,
+        Format::Mp3 | Format::Mp2 => FileType::Mpeg,
         Format::Flac => FileType::Flac,
         Format::Wav => FileType::Wav,
         Format::Aac | Format::AppleLossless => FileType::Mp4,

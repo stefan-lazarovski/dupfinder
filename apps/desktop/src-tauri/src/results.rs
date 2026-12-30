@@ -1,11 +1,15 @@
 //! Turns the last scan and the suggested cleanup into rows for the window.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use dupfinder_core::cleanup::{BrokenFile, Damage, Plan};
-use dupfinder_core::{Details, Kind, Level, ProblemKind, Report, display_path};
+use dupfinder_core::{
+    Details, Format, Kind, Level, ProblemKind, Report, display_path, music_format,
+};
+use dupfinder_platform::is_online_only;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -61,12 +65,17 @@ pub struct Better {
 
 #[derive(Debug, Serialize)]
 pub struct ProblemRow {
-    /// Only broken files that can be moved to quarantine have one.
+    /// `None` if the file is gone.
     pub id: Option<usize>,
     pub path: String,
     pub detail: String,
+    /// A broken file that can be moved to quarantine.
+    pub removable: bool,
     /// Ticked at first. Files with part of a song are not.
     pub suggested: bool,
+    pub playable: bool,
+    /// The length of the music. 0 if unknown.
+    pub seconds: u32,
 }
 
 /// Gives each file an id. Ids are never used again for another file, so an outdated window
@@ -105,6 +114,12 @@ impl Ids {
     fn id(&self, path: &Path) -> Option<usize> {
         self.ids.get(path).copied()
     }
+}
+
+/// Whether the player should try. It does not know WMA.
+fn can_play(path: &Path) -> bool {
+    let format = File::open(path).map(|file| music_format(&file));
+    matches!(format, Ok(Ok(format)) if format != Format::Wma)
 }
 
 /// `broken` is the plan for all broken files.
@@ -163,26 +178,39 @@ pub fn build(report: &Report, plan: &Plan, broken: &Plan, ids: &Ids) -> Results 
         .iter()
         .map(|skipped| (&skipped.path, skipped.reason.as_str()))
         .collect();
-    let problems = report.problems.iter().filter_map(|problem| {
+    // Finding out the formats takes a moment if there are many files.
+    let problems = report.problems.par_iter().filter_map(|problem| {
         let path = &problem.path;
+        let metadata = path.symlink_metadata();
+        let gone = matches!(&metadata, Err(e) if e.kind() == ErrorKind::NotFound);
+        if gone && matches!(problem.kind, ProblemKind::Empty | ProblemKind::Invalid) {
+            return None; // For example after a cleanup.
+        }
         let mut row = ProblemRow {
-            id: None,
+            id: ids.id(path).filter(|_| !gone),
             path: display_path(path),
             detail: problem.detail.clone(),
+            removable: false,
             suggested: false,
+            playable: false,
+            seconds: 0,
         };
         if let Some(file) = removable.get(path) {
-            row.id = ids.id(path);
             row.detail = file.describe();
+            row.removable = true;
             row.suggested = file.damage != Damage::PartOfSong;
-        } else if let Some(reason) = left_alone.get(path) {
-            row.detail += &format!(" ({reason})");
-        } else if matches!(problem.kind, ProblemKind::Empty | ProblemKind::Invalid)
-            && path
-                .metadata()
-                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-        {
-            return None; // Gone, for example after a cleanup.
+            row.playable = !row.suggested;
+            row.seconds = file.seconds;
+        } else {
+            if let Some(reason) = left_alone.get(path) {
+                row.detail += &format!(" ({reason})");
+            }
+            // Nobody searched a broken file for music if it must stay anyway.
+            let unknown = problem.kind == ProblemKind::Invalid && left_alone.contains_key(path);
+            row.playable = report.kind == Kind::Music
+                && !unknown
+                && metadata.is_ok_and(|m| m.is_file() && m.len() > 0 && !is_online_only(&m))
+                && can_play(path);
         }
         Some(row)
     });

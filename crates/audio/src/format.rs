@@ -1,7 +1,7 @@
 //! Tells formats apart by their content, and hashes the audio of formats other than MP3.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Cursor};
 
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32LE,
@@ -10,9 +10,10 @@ use symphonia::core::codecs::audio::well_known::{
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatReader, Track, TrackType};
-use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::default::formats::{FlacReader, IsoMp4Reader, MpaReader, OggReader, WavReader};
 
-use crate::{AudioError, leading_tag, read_at, stream};
+use crate::{AudioError, convert, leading_tag, read_at, remains, stream};
 
 pub(crate) const UNSUPPORTED: AudioError =
     AudioError::Invalid("this format cannot be decoded, or the file is copy-protected or damaged");
@@ -26,6 +27,7 @@ const MAX_WAV: usize = 1 << 30;
 pub enum Format {
     #[default]
     Mp3,
+    Mp2,
     Flac,
     Wav,
     AppleLossless,
@@ -39,6 +41,7 @@ impl Format {
     pub fn name(self) -> &'static str {
         match self {
             Self::Mp3 => "MP3",
+            Self::Mp2 => "MP2",
             Self::Flac => "FLAC",
             Self::Wav => "WAV",
             Self::AppleLossless => "Apple Lossless",
@@ -58,7 +61,14 @@ impl Format {
 /// Finds out the format of a file. Files that are nothing else count as MP3.
 pub fn format(file: &File) -> Result<Format, AudioError> {
     Ok(match container(file)? {
-        Container::Mpeg => Format::Mp3,
+        Container::Mpeg => {
+            let end = file.metadata()?.len();
+            match read_at::<2>(file, audio_start(file, end)?, end)? {
+                // The two bits after the version say which layer it is.
+                Some([0xFF, second]) if second & 0xE6 == 0xE4 => Format::Mp2,
+                _ => Format::Mp3,
+            }
+        }
         Container::Flac => Format::Flac,
         Container::Wav => Format::Wav,
         Container::Ogg => Format::Ogg,
@@ -279,13 +289,25 @@ fn hash_packets(
 
 /// Decodes a song to a WAV file with 16 bits, for players that do not know its format.
 pub fn to_wav(file: &File) -> Result<Vec<u8>, AudioError> {
+    decode_to_wav(crate::open(file)?)
+}
+
+/// The same for what is left of a broken MP3 file, leaving out everything that is not music.
+pub fn part_to_wav(file: &File) -> Result<Vec<u8>, AudioError> {
+    let music = Cursor::new(remains::music(file)?);
+    let stream = MediaSourceStream::new(Box::new(music), Default::default());
+    let reader = MpaReader::try_new(stream, Default::default()).map_err(convert)?;
+    decode_to_wav(Box::new(reader))
+}
+
+fn decode_to_wav(mut reader: Box<dyn FormatReader + '_>) -> Result<Vec<u8>, AudioError> {
     const HEADER: usize = 44;
-    let mut reader = open(file, container(file)?)?.ok_or(UNSUPPORTED)?;
     let track = reader.default_track(TrackType::Audio).ok_or(UNSUPPORTED)?;
     let id = track.id;
+    let options = AudioDecoderOptions::default().gapless(track.num_frames != Some(0));
     let parameters = parameters(track).ok_or(UNSUPPORTED)?;
     let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(parameters, &Default::default())
+        .make_audio_decoder(parameters, &options)
         .map_err(|_| UNSUPPORTED)?;
     let mut spec = None;
     let mut samples: Vec<i16> = Vec::new();

@@ -1,21 +1,24 @@
 <script lang="ts">
-  import { musicUrl, type FileRow } from './api'
+  import { musicUrl, type Playable } from './api'
   import { time } from './format'
 
   let { onerror }: { onerror: (message: string) => void } = $props()
 
   let audio: HTMLAudioElement
-  let file = $state.raw<FileRow | null>(null)
+  let file = $state.raw<Playable | null>(null)
   let group: unknown = null
   let position = $state(0)
   let paused = $state(true)
+  /** As the player reports it. */
+  let duration = $state(0)
+  let length = $derived(file?.seconds || duration)
   /** Where to continue after switching to another copy. */
   let resumeAt = 0
 
   export const playing = () => (paused ? null : (file?.id ?? null))
 
   /** Plays or pauses. Another copy from the same group continues at the same position. */
-  export function toggle(next: FileRow, nextGroup: unknown) {
+  export function toggle(next: Playable, nextGroup: unknown) {
     if (file?.id === next.id) {
       if (audio.paused) start()
       else audio.pause()
@@ -25,6 +28,8 @@
     resumeAt = file && group === nextGroup ? audio.currentTime : 0
     file = next
     group = nextGroup
+    position = 0
+    duration = 0
     audio.src = musicUrl(next.id)
     start()
   }
@@ -54,6 +59,7 @@
 <audio
   bind:this={audio}
   onloadedmetadata={loaded}
+  ondurationchange={() => (duration = Number.isFinite(audio.duration) ? audio.duration : 0)}
   ontimeupdate={() => (position = audio.currentTime)}
   onplay={() => (paused = false)}
   onpause={() => (paused = true)}
@@ -69,12 +75,12 @@
       type="range"
       aria-label="Position"
       min="0"
-      max={Math.max(file.seconds, 1)}
+      max={Math.max(length, 1)}
       step="0.1"
       value={position}
       oninput={(e) => (audio.currentTime = Number(e.currentTarget.value))}
     />
-    <span class="time">{time(file.seconds)}</span>
+    <span class="time">{time(length)}</span>
     <button class="plain" onclick={stop}>Close</button>
   </div>
 {/if}

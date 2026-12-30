@@ -16,7 +16,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use database::{Database, LoggedMove};
-pub use dupfinder_audio::{Format, format as music_format, to_wav};
+pub use dupfinder_audio::{Format, format as music_format, part_to_wav, to_wav};
 pub use group::{AudioSet, Group, IdenticalSet, Level, PhysicalFile, SoundMatch};
 pub use recommend::Details;
 pub use scan::{Options, Outcome, Progress, Report, scan};

@@ -141,7 +141,8 @@ fn serve_music(session: &Session, request: &Request<Vec<u8>>) -> Response<Vec<u8
         return failed(StatusCode::NOT_FOUND);
     };
     let range = request.headers().get(header::RANGE);
-    match media::read_part(&path, range.and_then(|range| range.to_str().ok())) {
+    let range = range.and_then(|range| range.to_str().ok());
+    match media::read_part(&path, range, session.has_part_of_song(&path)) {
         Ok(Some(part)) => {
             let end = (part.start + part.bytes.len() as u64).saturating_sub(1);
             let range = format!("bytes {}-{end}/{}", part.start, part.total);

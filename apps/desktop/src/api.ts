@@ -25,8 +25,18 @@ export type FileRow = {
   better: { id: number; name: string; level: Level; reason: string } | null
 }
 export type GroupRow = { level: Level; reason: string; files: FileRow[] }
-/** Only broken files that can be moved have an `id`. */
-export type Problem = { id: number | null; path: string; detail: string; suggested: boolean }
+/** What the player needs to know. `seconds` is 0 if unknown. */
+export type Playable = Pick<FileRow, 'id' | 'name' | 'folder' | 'seconds'>
+export type Problem = {
+  /** `null` if the file is gone. */
+  id: number | null
+  path: string
+  detail: string
+  removable: boolean
+  suggested: boolean
+  playable: boolean
+  seconds: number
+}
 export type Results = { groups: GroupRow[]; problems: Problem[]; files: number }
 export type Skipped = { path: string; reason: string }
 export type Start = {

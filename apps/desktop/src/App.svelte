@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Checked, type Done, type FileRow } from './api'
+  import { api, type Checked, type Done } from './api'
   import type { GroupRow, Kind, Level, Progress, Results, Skipped } from './api'
   import Dialog from './Dialog.svelte'
   import { count, levelName, size } from './format'
@@ -108,7 +108,7 @@
     results = found
     if (filter === 'problems' && found.problems.length === 0) filter = 'all'
     ticked = new Set([...ticked].filter((id) => left.has(id)))
-    const broken = new Set(found.problems.map((problem) => problem.id))
+    const broken = new Set(found.problems.flatMap(({ id, removable }) => (removable ? [id] : [])))
     tickedBroken = new Set([...tickedBroken].filter((id) => broken.has(id)))
   }
 
@@ -155,7 +155,7 @@
     await refresh()
   }
 
-  async function show(file: FileRow) {
+  async function show(file: { id: number }) {
     try {
       await api.showInFolder(file.id)
     } catch (e) {
@@ -292,7 +292,10 @@
           <ProblemList
             problems={results.problems}
             ticked={tickedBroken}
+            playing={player?.playing() ?? null}
             disabled={busy}
+            onplay={(file) => player?.toggle(file, file.id)}
+            onshow={show}
             ontick={(id, on) => {
               const next = new Set(tickedBroken)
               if (on) next.add(id)

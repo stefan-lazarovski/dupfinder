@@ -1,7 +1,7 @@
 //! The state behind the window.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -35,6 +35,8 @@ struct Current {
     folders: HashMap<Kind, Vec<PathBuf>>,
     ids: Ids,
     report: Option<Report>,
+    /// Broken files, of which only the music is played.
+    parts: HashSet<PathBuf>,
     /// The cleanup the user was asked to confirm.
     plan: Option<Plan>,
 }
@@ -252,7 +254,12 @@ impl Session {
     fn build(&self, database: &Database) -> Result<Option<Results>> {
         let plan = cleanup::plan(database, None).map_err(message)?;
         let broken = cleanup::plan_broken(database, None).map_err(message)?;
-        let current = self.current();
+        let mut current = self.current();
+        let parts = broken
+            .broken
+            .iter()
+            .filter(|file| file.damage == Damage::PartOfSong);
+        current.parts = parts.map(|file| file.path.clone()).collect();
         let report = current.report.as_ref();
         Ok(report.map(|report| results::build(report, &plan, &broken, &current.ids)))
     }
@@ -260,6 +267,11 @@ impl Session {
     /// A file of the current results.
     pub fn file(&self, id: usize) -> Option<PathBuf> {
         self.current().ids.path(id).cloned()
+    }
+
+    /// Whether the last results call this a broken file with some music left.
+    pub fn has_part_of_song(&self, path: &Path) -> bool {
+        self.current().parts.contains(path)
     }
 
     /// Checks which of the chosen files can be moved. `clean` then moves exactly those.

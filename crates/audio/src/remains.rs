@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek};
+use std::ops::Range;
 
 /// Larger files are never judged, because they are read into memory.
 const MAX_SIZE: u64 = 500_000_000;
@@ -21,23 +22,36 @@ pub enum Remains {
 }
 
 /// Searches every byte, also those in tags. Only for files that are not usable as a song.
-pub fn remains(mut file: &File) -> io::Result<Remains> {
+pub fn remains(file: &File) -> io::Result<Remains> {
+    Ok(read(file)?.map_or(Remains::Unsure, |bytes| search(&bytes).0))
+}
+
+/// The MPEG frames of a file with part of a song, without anything else.
+pub(crate) fn music(file: &File) -> io::Result<Vec<u8>> {
+    let Some(bytes) = read(file)? else {
+        return Ok(Vec::new());
+    };
+    let parts = search(&bytes).1.into_iter();
+    Ok(parts.flat_map(|part| &bytes[part]).copied().collect())
+}
+
+/// `None` if the file is too large, or changes meanwhile.
+fn read(mut file: &File) -> io::Result<Option<Vec<u8>>> {
     let size = file.metadata()?.len();
     if size > MAX_SIZE {
-        return Ok(Remains::Unsure);
+        return Ok(None);
     }
     let mut bytes = Vec::with_capacity(size as usize);
     file.rewind()?;
     file.take(MAX_SIZE).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != size {
-        return Ok(Remains::Unsure);
-    }
-    Ok(search(&bytes))
+    Ok((bytes.len() as u64 == size).then_some(bytes))
 }
 
-fn search(bytes: &[u8]) -> Remains {
+/// Also returns where the music is.
+fn search(bytes: &[u8]) -> (Remains, Vec<Range<usize>>) {
+    let mut music = Vec::new();
     if (0..bytes.len()).any(|at| other_format(bytes, at)) {
-        return Remains::Unsure;
+        return (Remains::Unsure, music);
     }
     let mut seconds = 0.0;
     let mut doubtful = false;
@@ -46,16 +60,18 @@ fn search(bytes: &[u8]) -> Remains {
         let (frames, end, length) = run(bytes, at);
         if frames >= MUSIC_FRAMES {
             seconds += length;
+            music.push(at..end);
         } else if frames > 1 || free_format(bytes, at) || aac(bytes, at) {
             doubtful = true;
         }
         at = if frames > 1 { end } else { at + 1 };
     }
-    match seconds {
+    let remains = match seconds {
         _ if doubtful && seconds == 0.0 => Remains::Unsure,
         0.0 => Remains::Nothing,
         _ => Remains::Part(f64::ceil(seconds) as u32),
-    }
+    };
+    (remains, music)
 }
 
 /// The start of a format other than MP3, or of one that can contain others.
@@ -220,6 +236,10 @@ mod tests {
     use xtask::synth::{Pcm, Rng};
 
     use super::*;
+
+    fn search(bytes: &[u8]) -> Remains {
+        super::search(bytes).0
+    }
 
     fn pcm(seconds: usize) -> Pcm {
         let mut rng = Rng::new(8, 0);
