@@ -70,13 +70,22 @@ pub struct Report {
 }
 
 impl Report {
-    /// Divides the pairs into `possible` and `kept` again, after the user decided on some.
+    /// Divides the pairs into `possible` and `kept` again, after the user decided on some. Both
+    /// start with the pairs that are most alike.
     /// Only for the report of the last scan.
     pub fn update_kept(&mut self, database: &Database) -> Result<(), Error> {
         let open: HashSet<(PathBuf, PathBuf)> = database.possible_pairs()?.into_iter().collect();
         let mut pairs = std::mem::take(&mut self.possible);
         pairs.append(&mut self.kept);
-        pairs.sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
+        // Songs with only the same melody come after recordings that match at least half.
+        let alike = |found: &SoundMatch| match (self.kind, found.error) {
+            (Kind::Music, None) => found.coverage / 2.0,
+            _ => found.coverage,
+        };
+        pairs.sort_by(|x, y| {
+            let order = alike(y).total_cmp(&alike(x));
+            order.then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b)))
+        });
         (self.possible, self.kept) = pairs
             .into_iter()
             .partition(|found| open.contains(&(found.a.clone(), found.b.clone())));
@@ -153,9 +162,6 @@ pub fn scan(
 
     let mut grouped = group::group(sets, links);
     grouped.possible.extend(by_melody);
-    grouped
-        .possible
-        .sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let mut report = Report {
         kind: options.kind,

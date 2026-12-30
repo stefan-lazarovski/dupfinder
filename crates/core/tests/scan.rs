@@ -567,6 +567,45 @@ fn cancelling_keeps_finished_fingerprints() {
 }
 
 #[test]
+fn the_most_similar_pairs_come_first() {
+    let dir = TempDir::new();
+    let encode =
+        |pcm: &Pcm, bitrate| xtask::mp3::encode(pcm, xtask::mp3::Encoding::cbr(bitrate)).unwrap();
+    let (low, high) = (xtask::mp3::Bitrate::Kbps128, xtask::mp3::Bitrate::Kbps192);
+    let song = Song::new(Rng::new(1, 0), 60.0);
+    let original = song.render();
+    // The names sort the other way round.
+    dir.write("z - some song.mp3", &encode(&original, high));
+    dir.write("y - some song (live).mp3", &encode(&original, low));
+    dir.write("x short.mp3", &encode(&song.radio_edit().render(), high));
+    let remix = song.remix(Rng::new(1, 1)).render();
+    dir.write("w - some song (remix).mp3", &encode(&remix, high));
+    let mut mix = original;
+    for seed in 2..8 {
+        let next = Song::new(Rng::new(seed, 0), 60.0).render();
+        mix.left.extend(next.left);
+        mix.right.extend(next.right);
+    }
+    dir.write("a party.mp3", &encode(&mix, low));
+
+    let report = dir.scan();
+    let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy()[..1].to_owned();
+    let of_original = report.possible.iter().filter(|found| name(&found.b) == "z");
+    let order: Vec<_> = of_original.map(|found| name(&found.a)).collect();
+    assert_eq!(order, ["y", "x", "w", "a"], "{:?}", report.possible);
+    assert_eq!(dir.scan().possible, report.possible);
+
+    // A decision leaves the others in order, and taking it back restores all of it.
+    let second = &report.possible[1];
+    dir.database().keep_both(&second.a, &second.b).unwrap();
+    let mut left = report.possible.clone();
+    left.remove(1);
+    assert_eq!(dir.scan().possible, left);
+    dir.database().compare_again(&second.a, &second.b).unwrap();
+    assert_eq!(dir.scan().possible, report.possible);
+}
+
+#[test]
 fn songs_with_the_same_name_need_the_same_melody() {
     let dir = TempDir::new();
     let encode = |song: &Song| {
@@ -692,6 +731,10 @@ fn check_similar_pictures(seed: u64, scenes: usize) {
     let report = dir.scan_pictures();
     assert_eq!(snapshot(&dir.music()), before, "scanning changed a file");
     assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let closest_first = report
+        .possible
+        .is_sorted_by(|x, y| x.coverage >= y.coverage);
+    assert!(closest_first, "{:?}", report.possible);
 
     let found = pairs(&report);
     let (mut copies, mut likely, mut changed, mut shown) = (0, 0, 0, 0);

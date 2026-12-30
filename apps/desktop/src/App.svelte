@@ -347,7 +347,7 @@
               {kind === 'pictures'
                 ? 'These may be different pictures. Click one to compare them, then tick the ones to remove.'
                 : 'These may be different versions of a song. Listen first, then tick the ones to remove.'}
-              “Keep both” takes a pair off the list.
+              The most similar pairs come first. “Keep both” takes a pair off the list.
             </p>
           {:else if filter === 'kept'}
             <p class="hint">You chose to keep both files of these pairs. “Compare again” puts a pair back in the list.</p>
