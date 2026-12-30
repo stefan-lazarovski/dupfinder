@@ -223,6 +223,63 @@ fn possible_files_move_when_ticked() {
 }
 
 #[test]
+fn both_files_of_a_pair_can_be_kept() {
+    let (fixture, results) = Fixture::new();
+    let session = &fixture.session;
+    let before = fixture.files();
+    let pairs = |rows: &[GroupRow]| rows.iter().filter(|g| g.level == "possible").count();
+    let total = pairs(&results.groups);
+    // A file that only has Possible matches, and all its pairs.
+    let sure = results.groups.iter().filter(|g| g.level != "possible");
+    let grouped: Vec<usize> = sure.flat_map(ids).collect();
+    let only_possible = files(&results).find(|file| !grouped.contains(&file.id));
+    let single = only_possible.unwrap().id;
+    let of_single = results.groups.iter().map(ids);
+    let of_single: Vec<_> = of_single.filter(|ids| ids.contains(&single)).collect();
+    let (a, b) = (of_single[0][0], of_single[0][1]);
+
+    // A cleanup that waits for the confirmation is forgotten.
+    assert_eq!(session.check(&[single]).unwrap().files, 1);
+    session.keep_both(a, b).unwrap();
+    assert!(session.clean(&|_| {}).is_err());
+    let after = session.results().unwrap().unwrap();
+    assert_eq!((pairs(&after.groups), after.kept.len()), (total - 1, 1));
+    assert_eq!(ids(&after.kept[0]), [a, b]);
+    assert!(session.file(a).is_some(), "it can still be played");
+    // Without any pair left, the file cannot be moved.
+    for pair in &of_single[1..] {
+        session.keep_both(pair[0], pair[1]).unwrap();
+    }
+    let checked = session.check(&[single]).unwrap();
+    assert_eq!((checked.files, checked.skipped.len()), (0, 1));
+    let after = session.results().unwrap().unwrap();
+    let rows = after.kept.iter().flat_map(|group| &group.files);
+    assert!(rows.filter(|f| f.id == single).all(|f| !f.removable));
+    for pair in &of_single[1..] {
+        session.compare_again(pair[0], pair[1]).unwrap();
+    }
+
+    // Only pairs can be kept, and only ones in the results.
+    let sure = results
+        .groups
+        .iter()
+        .find(|g| g.level != "possible")
+        .unwrap();
+    assert!(session.keep_both(ids(sure)[0], ids(sure)[1]).is_err());
+    assert!(session.keep_both(a, usize::MAX).is_err());
+
+    let again = session.scan(&|_| {}).unwrap().unwrap();
+    assert_eq!((pairs(&again.groups), again.kept.len()), (total - 1, 1));
+    let [a, b] = ids(&again.kept[0])[..] else {
+        panic!("a pair has two files")
+    };
+    session.compare_again(a, b).unwrap();
+    let back = session.results().unwrap().unwrap();
+    assert_eq!((pairs(&back.groups), back.kept.len()), (total, 0));
+    assert_eq!(fixture.files(), before);
+}
+
+#[test]
 fn pictures_and_music_have_their_own_folders_and_results() {
     let (fixture, _) = Fixture::new();
     let session = &fixture.session;

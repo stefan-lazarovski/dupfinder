@@ -62,6 +62,16 @@ fn results(session: State<Session>) -> Result<Option<Results>> {
 }
 
 #[tauri::command(async)]
+fn keep_both(session: State<Session>, a: usize, b: usize) -> Result<()> {
+    session.keep_both(a, b)
+}
+
+#[tauri::command(async)]
+fn compare_again(session: State<Session>, a: usize, b: usize) -> Result<()> {
+    session.compare_again(a, b)
+}
+
+#[tauri::command(async)]
 fn check(session: State<Session>, ids: Vec<usize>) -> Result<Checked> {
     session.check(&ids)
 }
@@ -190,6 +200,8 @@ fn main() -> ExitCode {
             remove_folder,
             scan,
             results,
+            keep_both,
+            compare_again,
             check,
             check_broken,
             clean,

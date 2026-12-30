@@ -37,7 +37,8 @@ export type Problem = {
   playable: boolean
   seconds: number
 }
-export type Results = { groups: GroupRow[]; problems: Problem[]; files: number }
+/** `kept` holds the Possible matches of which the user wants both files. */
+export type Results = { groups: GroupRow[]; kept: GroupRow[]; problems: Problem[]; files: number }
 export type Skipped = { path: string; reason: string }
 export type Start = {
   kind: Kind
@@ -71,6 +72,8 @@ export const api = {
   removeFolder: (index: number) => invoke<string[]>('remove_folder', { index }),
   scan: (show: (progress: Progress) => void) => withProgress<Results | null>('scan', show),
   results: () => invoke<Results | null>('results'),
+  keepBoth: (a: number, b: number) => invoke<void>('keep_both', { a, b }),
+  compareAgain: (a: number, b: number) => invoke<void>('compare_again', { a, b }),
   check: (ids: number[]) => invoke<Checked>('check', { ids }),
   checkBroken: (ids: number[]) => invoke<Checked>('check_broken', { ids }),
   clean: (show: (progress: Progress) => void) => withProgress<Done>('clean', show),

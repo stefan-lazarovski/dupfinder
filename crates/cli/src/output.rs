@@ -53,6 +53,12 @@ pub fn to_text(report: &Report) -> String {
         }
         line(String::new());
     }
+    if !report.kept.is_empty() {
+        let count = report.kept.len();
+        line(format!(
+            "Possible matches left out, because you chose to keep both: {count}\n"
+        ));
+    }
     if !report.hard_links.is_empty() {
         line("Same file under several names (hard links, not duplicates):".into());
         for file in &report.hard_links {
@@ -154,6 +160,7 @@ pub fn to_json(report: &Report) -> Value {
         "songs_decoded": report.songs_decoded,
         "groups": list(&report.groups, group),
         "possible": list(&report.possible, sound_match),
+        "kept_both": list(&report.kept, sound_match),
         "hard_links": list(&report.hard_links, file),
         "problems": list(&report.problems, problem),
     })

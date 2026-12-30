@@ -391,10 +391,11 @@ fn a_crash_at_any_step_loses_nothing() {
 
 #[test]
 fn an_upgrade_keeps_the_undo_log() {
-    let to_7 = "ALTER TABLE moves DROP COLUMN damage;";
-    let to_6 = "ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;";
+    let to_8 = "DROP TABLE kept_pairs;";
+    let to_7 = "DROP TABLE kept_pairs; ALTER TABLE moves DROP COLUMN damage;";
+    let to_6 = "DROP TABLE kept_pairs; ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;";
     let to_5 = format!("{to_6} DROP TABLE looks;");
-    let to_4 = "ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;
+    let to_4 = "DROP TABLE kept_pairs; ALTER TABLE moves DROP COLUMN damage; ALTER TABLE moves DROP COLUMN level;
         DROP TABLE looks; DROP TABLE last_scan;
         ALTER TABLE scanned_folders RENAME TO new_folders;
         CREATE TABLE scanned_folders (path BLOB PRIMARY KEY) WITHOUT ROWID;
@@ -407,6 +408,7 @@ fn an_upgrade_keeps_the_undo_log() {
         (5, &to_5),
         (6, to_6),
         (7, to_7),
+        (8, to_8),
     ] {
         let (fixture, _, extra) = two_copies();
         fixture.apply(&fixture.plan(&[]));
@@ -417,7 +419,7 @@ fn an_upgrade_keeps_the_undo_log() {
         drop(old);
         assert_eq!(fixture.in_quarantine(), 1);
         let entry = quarantined(&fixture.database()).unwrap().remove(0);
-        assert_eq!(entry.level.is_some(), version == 7);
+        assert_eq!(entry.level.is_some(), version >= 7);
         assert_eq!(entry.damage, None);
         assert_eq!(fixture.restore_all().done, [extra]);
         // What an older version moved can also still be deleted.
@@ -438,8 +440,10 @@ fn empty_files_that_version_7_moved_can_be_deleted() {
     let (fixture, empty) = one_empty();
     fixture.apply(&empty_plan(&fixture));
     let old = rusqlite::Connection::open(fixture.root.join("library.db")).unwrap();
-    old.execute_batch("ALTER TABLE moves DROP COLUMN damage; PRAGMA user_version = 7;")
-        .unwrap();
+    old.execute_batch(
+        "DROP TABLE kept_pairs; ALTER TABLE moves DROP COLUMN damage; PRAGMA user_version = 7;",
+    )
+    .unwrap();
     drop(old);
     let entry = quarantined(&fixture.database()).unwrap().remove(0);
     assert_eq!(entry.damage, Some(Damage::Empty));
@@ -763,6 +767,69 @@ fn deleting_a_possible_file_needs_the_very_file_it_matched() {
     let changes = fixture.delete_all();
     assert_eq!(changes.done, [high]);
     assert_eq!(changes.skipped[0].path, low);
+}
+
+#[test]
+fn keeping_both_lasts_and_can_be_taken_back() {
+    let (fixture, [a, b, c]) = three_versions();
+    let before = fixture.files();
+    let counts = |report: &crate::Report| (report.possible.len(), report.kept.len());
+    assert!(fixture.database().keep_both(&b, &a).unwrap());
+    assert!(
+        fixture.database().keep_both(&a, &b).unwrap(),
+        "twice is fine"
+    );
+    // It is gone at once and after another scan. The other pairs can still be used.
+    let left = fixture.database().possible_pairs().unwrap();
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|(x, y)| *x == c || *y == c));
+    assert_eq!(counts(&fixture.scan()), (2, 1));
+    let plan = fixture.plan(&[&a]);
+    assert_eq!((plan.moves.len(), &plan.moves[0].keep), (1, &c));
+    // With c ticked too, a and b have nothing left that they match.
+    assert!(fixture.plan(&[&a, &c]).moves.iter().all(|m| m.path == c));
+
+    // With both pairs of a marked, nothing justifies moving it.
+    assert!(fixture.database().keep_both(&a, &c).unwrap());
+    let plan = fixture.plan(&[&a]);
+    assert!(plan.moves.is_empty());
+    let reason = "the last scan did not find a duplicate of it";
+    assert_eq!(reasons(&plan.skipped), [reason]);
+    assert_eq!(fixture.files(), before);
+
+    fixture.database().compare_again(&c, &a).unwrap();
+    assert_eq!(fixture.plan(&[&a]).moves.len(), 1);
+    assert_eq!(counts(&fixture.scan()), (2, 1));
+    fixture.database().compare_again(&a, &b).unwrap();
+    assert_eq!(counts(&fixture.scan()), (3, 0));
+    assert_eq!(fixture.files(), before);
+}
+
+#[test]
+fn keeping_both_is_about_the_music_not_the_file() {
+    let (fixture, [a, b, _]) = three_versions();
+    assert!(fixture.database().keep_both(&a, &b).unwrap());
+    // Another folder, and other tags.
+    fs::create_dir(fixture.music().join("sub")).unwrap();
+    let moved = fixture.music().join("sub").join("song.mp3");
+    fs::rename(&a, &moved).unwrap();
+    let mut tagged = fs::read(&b).unwrap();
+    let mut tag = [0; 128];
+    tag[..8].copy_from_slice(b"TAGtitle");
+    tagged.extend(tag);
+    fs::write(&b, tagged).unwrap();
+    // The file changed after the scan, so nobody knows what it holds now.
+    assert!(!fixture.database().keep_both(&b, &moved).unwrap());
+    let report = fixture.scan();
+    assert_eq!((report.possible.len(), report.kept.len()), (2, 1));
+
+    // Other music under the same name: it shows up again.
+    fs::write(&b, song_at(xtask::mp3::Bitrate::Kbps256)).unwrap();
+    let report = fixture.scan();
+    assert_eq!((report.possible.len(), report.kept.len()), (3, 0));
+
+    fs::remove_file(&b).unwrap();
+    assert!(!fixture.database().keep_both(&b, &moved).unwrap());
 }
 
 /// An empty song in a subfolder next to other files, scanned.

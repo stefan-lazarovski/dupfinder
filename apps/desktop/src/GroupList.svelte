@@ -15,8 +15,12 @@
     /** Plays a song, or shows the pictures of a group. */
     onopen: (file: FileRow, group: GroupRow) => void
     onshow: (file: FileRow) => void
+    /** For Possible matches: keep both files, or take that back if `kept`. */
+    ondecide: (group: GroupRow) => void
+    /** Whether these are the pairs of which the user keeps both. They have no tick boxes. */
+    kept: boolean
   }
-  let { kind, groups, roots, ticked, playing, disabled, ontick, onopen, onshow }: Props = $props()
+  let { kind, groups, roots, ticked, playing, disabled, ontick, onopen, onshow, ondecide, kept }: Props = $props()
 
   // Only the visible rows are drawn. So every row needs a known height.
   const GROUP = 44
@@ -110,6 +114,7 @@
       {#if file}
         {const isTicked = $derived(ticked.has(file.id))}
         <div class={['file', { ticked: isTicked }]} style:top="{top}px" style:height="{FILE}px">
+          {#if !kept}
           <label class="tick" title={tickHint(group, file)}>
             <input
               type="checkbox"
@@ -119,6 +124,7 @@
               onchange={(e) => ontick(new Map([[file.id, e.currentTarget.checked]]))}
             />
           </label>
+          {/if}
           {#if kind === 'pictures'}
             <button
               class="plain preview"
@@ -158,18 +164,30 @@
               <div class="best">Suggested to keep</div>
             {/if}
           </div>
+          {#if !kept}
           <button
             class="plain"
             {disabled}
             title={group.level === 'possible' ? 'Tick the other file' : 'Tick all other copies'}
             onclick={() => keepOnly(group, file)}>Keep only this</button
           >
+          {/if}
           <button class="plain" onclick={() => onshow(file)}>Show in folder</button>
         </div>
       {:else}
         <div class="group" style:top="{top}px" style:height="{GROUP}px">
           <span class="level {group.level}">{levelName(group.level, kind)}</span>
           <span class="cut">{count(group.files.length, 'file')}: {group.reason}</span>
+          {#if group.level === 'possible'}
+            <!-- The next pair moves up, so the second half of a double click must not count. -->
+            <button
+              class="decide"
+              {disabled}
+              title={kept ? 'Put this pair back in the list' : 'Do not show this pair again. No file is changed'}
+              onclick={(e) => e.detail < 2 && ondecide(group)}
+              >{kept ? 'Compare again' : 'Keep both'}</button
+            >
+          {/if}
         </div>
       {/if}
     {/each}
@@ -219,6 +237,12 @@
     width: 112px;
     height: 84px;
     padding: 0;
+  }
+  .decide {
+    flex: none;
+    margin-left: auto;
+    color: var(--text);
+    padding: 4px 10px;
   }
   .tick {
     display: grid;

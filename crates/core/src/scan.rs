@@ -62,9 +62,26 @@ pub struct Report {
     pub groups: Vec<Group>,
     /// Pairs that may be versions of the same song.
     pub possible: Vec<SoundMatch>,
+    /// Such pairs of which the user wants to keep both. See `Database::keep_both`.
+    pub kept: Vec<SoundMatch>,
     /// Files with several names (hard links) and no duplicate.
     pub hard_links: Vec<PhysicalFile>,
     pub problems: Vec<Problem>,
+}
+
+impl Report {
+    /// Divides the pairs into `possible` and `kept` again, after the user decided on some.
+    /// Only for the report of the last scan.
+    pub fn update_kept(&mut self, database: &Database) -> Result<(), Error> {
+        let open: HashSet<(PathBuf, PathBuf)> = database.possible_pairs()?.into_iter().collect();
+        let mut pairs = std::mem::take(&mut self.possible);
+        pairs.append(&mut self.kept);
+        pairs.sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
+        (self.possible, self.kept) = pairs
+            .into_iter()
+            .partition(|found| open.contains(&(found.a.clone(), found.b.clone())));
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +157,7 @@ pub fn scan(
         .possible
         .sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
     problems.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
-    let report = Report {
+    let mut report = Report {
         kind: options.kind,
         folders: found.roots,
         files: found.files.len(),
@@ -148,10 +165,12 @@ pub fn scan(
         songs_decoded,
         groups: grouped.groups,
         possible: grouped.possible,
+        kept: Vec::new(),
         hard_links: grouped.hard_links,
         problems,
     };
     database.save_report(&report)?;
+    report.update_kept(database)?;
     Ok(Outcome::Completed(report))
 }
 

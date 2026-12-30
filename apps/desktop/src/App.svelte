@@ -32,7 +32,7 @@
   /** Whether the user confirms moving broken files, not duplicates. */
   let confirmingBroken = $state(false)
   let message = $state.raw<{ title: string; text: string; skipped: Skipped[] } | null>(null)
-  let filter = $state<Level | 'all' | 'problems'>('all')
+  let filter = $state<Level | 'all' | 'kept' | 'problems'>('all')
   let search = $state('')
   let player = $state<Player>()
   let list = $state<GroupList>()
@@ -107,6 +107,7 @@
     const left = new Set(allFiles(found).flatMap((file) => (file.removable ? [file.id] : [])))
     results = found
     if (filter === 'problems' && found.problems.length === 0) filter = 'all'
+    if (filter === 'kept' && found.kept.length === 0) filter = 'possible'
     ticked = new Set([...ticked].filter((id) => left.has(id)))
     const broken = new Set(found.problems.flatMap(({ id, removable }) => (removable ? [id] : [])))
     tickedBroken = new Set([...tickedBroken].filter((id) => broken.has(id)))
@@ -126,6 +127,30 @@
       else next.delete(id)
     }
     ticked = next
+  }
+
+  /** Takes a Possible match off the list, or puts it back. */
+  async function decide(group: GroupRow) {
+    const [a, b] = group.files
+    if (!results || busy || !a || !b) return
+    if (filter === 'kept') {
+      const done = await run('Updating the results', async () => {
+        await api.compareAgain(a.id, b.id)
+        return true
+      })
+      if (done) await refresh()
+      return
+    }
+    try {
+      await api.keepBoth(a.id, b.id)
+    } catch (e) {
+      message = { title: 'This pair stays in the list', text: String(e), skipped: [] }
+      return
+    }
+    const groups = results.groups.filter((other) => other !== group)
+    results = { ...results, groups, kept: [...results.kept, group] }
+    // Nothing hidden may move. A file with a better exact copy is ticked because of that copy.
+    tick(new Map([a, b].flatMap((file) => (file.better ? [] : [[file.id, false] as const]))))
   }
 
   async function clean() {
@@ -164,7 +189,7 @@
   }
 
   let searchable = $derived(
-    (results?.groups ?? []).map((group) => ({
+    ((filter === 'kept' ? results?.kept : results?.groups) ?? []).map((group) => ({
       group,
       text: group.files
         .map((f) => [f.folder, f.name, f.artist, f.title, f.taken].join('\n'))
@@ -175,7 +200,7 @@
   let shown = $derived.by(() => {
     const wanted = search.trim().toLowerCase()
     return searchable
-      .filter(({ group }) => filter === 'all' || group.level === filter)
+      .filter(({ group }) => filter === 'all' || filter === 'kept' || group.level === filter)
       .filter(({ text }) => text.includes(wanted))
       .map(({ group }) => group)
   })
@@ -197,7 +222,7 @@
   </button>
 {/snippet}
 
-{#snippet filterButton(name: Level | 'all' | 'problems', label: string, n: number)}
+{#snippet filterButton(name: Level | 'all' | 'kept' | 'problems', label: string, n: number)}
   <button
     class="plain filter"
     aria-pressed={filter === name}
@@ -276,6 +301,9 @@
           {#each levels as level}
             {@render filterButton(level, levelName(level, kind), counts[level])}
           {/each}
+          {#if results.kept.length > 0 || filter === 'kept'}
+            {@render filterButton('kept', 'Kept both', results.kept.length)}
+          {/if}
           {#if results.problems.length > 0}
             {@render filterButton('problems', 'Problems', results.problems.length)}
           {/if}
@@ -306,9 +334,9 @@
           />
         {:else if shown.length === 0}
           <div class="center">
-            <h2>{results.groups.length === 0 ? 'No duplicates found' : 'Nothing matches'}</h2>
+            <h2>{results.groups.length + results.kept.length === 0 ? 'No duplicates found' : 'Nothing matches'}</h2>
             <p class="muted">
-              {results.groups.length === 0
+              {results.groups.length + results.kept.length === 0
                 ? `Dupfinder checked ${count(results.files, 'file')}.`
                 : 'Try another search or filter.'}
             </p>
@@ -319,7 +347,10 @@
               {kind === 'pictures'
                 ? 'These may be different pictures. Click one to compare them, then tick the ones to remove.'
                 : 'These may be different versions of a song. Listen first, then tick the ones to remove.'}
+              “Keep both” takes a pair off the list.
             </p>
+          {:else if filter === 'kept'}
+            <p class="hint">You chose to keep both files of these pairs. “Compare again” puts a pair back in the list.</p>
           {/if}
           <GroupList
             bind:this={list}
@@ -335,9 +366,11 @@
               else player?.toggle(file, group)
             }}
             onshow={show}
+            ondecide={decide}
+            kept={filter === 'kept'}
           />
         {/if}
-        {#if filter !== 'problems'}
+        {#if filter !== 'problems' && filter !== 'kept'}
           <footer class="row">
             <span class="grow">
               {count(ticked.size, 'file')} ticked, {size(tickedBytes)}

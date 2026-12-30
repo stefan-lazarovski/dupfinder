@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use dupfinder_audio::{FINGERPRINT_VERSION, NOTES_VERSION, Notes};
 use dupfinder_image::{LOOK_VERSION, Look};
 use dupfinder_platform::{path_from_bytes, path_to_bytes};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::group::Hash;
 use crate::{Error, Kind, Level, Problem, ProblemKind, Report, SoundMatch};
 
 /// Raise this when the tables change, or when hashes are calculated differently.
-const VERSION: i64 = 8;
+const VERSION: i64 = 9;
 
 /// Version 1. Newer versions are reached step by step, which keeps stored hashes.
 const SCHEMA: &str = "
@@ -80,6 +80,15 @@ CREATE TABLE matches (
     error    REAL NOT NULL,
     reason   TEXT NOT NULL
 );
+";
+
+const UPGRADE_TO_9: &str = "
+-- Possible pairs of which the user wants both. The smaller audio or picture hash comes first.
+CREATE TABLE kept_pairs (
+    hash_a BLOB NOT NULL,
+    hash_b BLOB NOT NULL,
+    PRIMARY KEY (hash_a, hash_b)
+) WITHOUT ROWID;
 ";
 
 const UPGRADE_TO_8: &str = "
@@ -340,7 +349,10 @@ impl Database {
             if version < 7 {
                 transaction.execute_batch(UPGRADE_TO_7)?;
             }
-            transaction.execute_batch(UPGRADE_TO_8)?;
+            if version < 8 {
+                transaction.execute_batch(UPGRADE_TO_8)?;
+            }
+            transaction.execute_batch(UPGRADE_TO_9)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
             transaction.commit()?;
         }
@@ -576,6 +588,7 @@ impl Database {
             save_matches(&transaction, Some(id), &group.matches)?;
         }
         save_matches(&transaction, None, &report.possible)?;
+        save_matches(&transaction, None, &report.kept)?;
         for Problem { path, kind, detail } in &report.problems {
             transaction.execute(
                 "INSERT INTO problems VALUES (?1, ?2, ?3)",
@@ -618,16 +631,66 @@ impl Database {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The two files of each Possible match in the last scan.
+    /// The two files of each Possible match in the last scan, without those the user keeps both of.
     pub(crate) fn possible_pairs(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
         let mut query = self.0.prepare(
-            "SELECT path_a, path_b FROM matches WHERE group_id IS NULL ORDER BY path_a, path_b",
+            "SELECT path_a, path_b FROM matches
+             LEFT JOIN files AS a ON a.path = path_a
+             LEFT JOIN files AS b ON b.path = path_b
+             LEFT JOIN kept_pairs ON hash_a = min(a.audio_hash, b.audio_hash)
+                AND hash_b = max(a.audio_hash, b.audio_hash)
+             WHERE group_id IS NULL AND hash_a IS NULL
+             ORDER BY path_a, path_b",
         )?;
         let rows = query.query_map([], |row| {
             let path = |bytes: Vec<u8>| path_from_bytes(&bytes);
             Ok((path(row.get(0)?), path(row.get(1)?)))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Remembers that the user wants both files of a Possible match. It then no longer counts as
+    /// a match, also not in later scans, until the audio or picture changes.
+    /// Returns false if a file is gone or changed after the last scan. Nothing is stored then.
+    pub fn keep_both(&mut self, a: &Path, b: &Path) -> Result<bool, Error> {
+        let mut hashes = Vec::new();
+        for path in [a, b] {
+            let Some((stamp, Some(hash))) = self.stored_hash(path)? else {
+                return Ok(false);
+            };
+            let now = std::fs::metadata(path).and_then(|metadata| crate::scan::stamp(&metadata));
+            if now.ok() != Some(stamp) {
+                return Ok(false);
+            }
+            hashes.push(hash);
+        }
+        hashes.sort_unstable();
+        let insert = "INSERT OR IGNORE INTO kept_pairs VALUES (?1, ?2)";
+        self.0.execute(insert, params![hashes[0], hashes[1]])?;
+        Ok(true)
+    }
+
+    /// Makes two files a Possible match again after `keep_both`.
+    pub fn compare_again(&mut self, a: &Path, b: &Path) -> Result<(), Error> {
+        let hash = |path| Ok::<_, Error>(self.stored_hash(path)?.and_then(|(_, hash)| hash));
+        if let (Some(a), Some(b)) = (hash(a)?, hash(b)?) {
+            let delete = "DELETE FROM kept_pairs WHERE hash_a = ?1 AND hash_b = ?2";
+            self.0.execute(delete, params![a.min(b), a.max(b)])?;
+        }
+        Ok(())
+    }
+
+    /// What the last scan stored about one file. There is no hash without usable audio.
+    fn stored_hash(&self, path: &Path) -> Result<Option<(Stamp, Option<Hash>)>, Error> {
+        let query = "SELECT size, modified_ns, audio_hash FROM files WHERE path = ?1";
+        let row = self.0.query_row(query, [path_to_bytes(path)], |row| {
+            let stamp = Stamp {
+                size: row.get::<_, i64>(0)? as u64,
+                modified_ns: row.get(1)?,
+            };
+            Ok((stamp, row.get(2)?))
+        });
+        Ok(row.optional()?)
     }
 
     /// What the last scan looked for.

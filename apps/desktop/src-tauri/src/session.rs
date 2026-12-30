@@ -17,6 +17,8 @@ use crate::results::{self, Ids, Results};
 /// Errors are messages for the user.
 type Result<T> = std::result::Result<T, String>;
 
+const OUTDATED: &str = "These results are out of date. Please scan again.";
+
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct Session {
@@ -274,6 +276,48 @@ impl Session {
         self.current().parts.contains(path)
     }
 
+    /// Takes a Possible match off the list, because the user wants both files.
+    /// Does not build new results, which could take a while and is not needed.
+    pub fn keep_both(&self, a: usize, b: usize) -> Result<()> {
+        self.decide(a, b, |database, a, b| {
+            if database.keep_both(a, b).map_err(message)? {
+                return Ok(());
+            }
+            Err("A file is gone or changed after the last scan, so scan again first.".into())
+        })
+    }
+
+    /// Takes `keep_both` back.
+    pub fn compare_again(&self, a: usize, b: usize) -> Result<()> {
+        self.decide(a, b, |database, a, b| {
+            database.compare_again(a, b).map_err(message)
+        })
+    }
+
+    fn decide(
+        &self,
+        a: usize,
+        b: usize,
+        action: impl FnOnce(&mut Database, &Path, &Path) -> Result<()>,
+    ) -> Result<()> {
+        self.run(|database| {
+            // This also forgets a cleanup that was planned with the old matches.
+            let paths = self.chosen(&[a, b])?;
+            let mut current = self.current();
+            let report = current.report.as_mut().ok_or(OUTDATED)?;
+            let mut pairs = report.possible.iter().chain(&report.kept);
+            let pair = pairs.find(|found| {
+                [&found.a, &found.b] == [&paths[0], &paths[1]]
+                    || [&found.a, &found.b] == [&paths[1], &paths[0]]
+            });
+            if pair.is_none() {
+                return Err("These two files are not a Possible match.".into());
+            }
+            action(database, &paths[0], &paths[1])?;
+            report.update_kept(database).map_err(message)
+        })
+    }
+
     /// Checks which of the chosen files can be moved. `clean` then moves exactly those.
     pub fn check(&self, ids: &[usize]) -> Result<Checked> {
         self.run(|database| {
@@ -302,7 +346,7 @@ impl Session {
             .collect();
         paths
             .filter(|_| current.report.is_some())
-            .ok_or_else(|| "These results are out of date. Please scan again.".into())
+            .ok_or_else(|| OUTDATED.into())
     }
 
     /// Remembers the plan until the user confirms it.

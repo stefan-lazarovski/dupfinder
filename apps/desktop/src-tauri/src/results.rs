@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use dupfinder_core::cleanup::{BrokenFile, Damage, Plan};
 use dupfinder_core::{
-    Details, Format, Kind, Level, ProblemKind, Report, display_path, music_format,
+    Details, Format, Kind, Level, ProblemKind, Report, SoundMatch, display_path, music_format,
 };
 use dupfinder_platform::is_online_only;
 use rayon::prelude::*;
@@ -16,6 +16,8 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct Results {
     pub groups: Vec<GroupRow>,
+    /// Possible matches of which the user wants to keep both files.
+    pub kept: Vec<GroupRow>,
     pub problems: Vec<ProblemRow>,
     pub files: usize,
 }
@@ -97,6 +99,7 @@ impl Ids {
         let possible = report
             .possible
             .iter()
+            .chain(&report.kept)
             .flat_map(|found| [&found.a, &found.b]);
         let problems = report.problems.iter().map(|problem| &problem.path);
         for path in grouped.chain(possible).chain(problems) {
@@ -152,22 +155,20 @@ pub fn build(report: &Report, plan: &Plan, broken: &Plan, ids: &Ids) -> Results 
         .iter()
         .filter_map(|group| builder.group(group))
         .collect();
-    let possible: Vec<GroupRow> = report
-        .possible
-        .par_iter()
-        .filter_map(|found| {
-            let files = [&found.a, &found.b].map(|path| builder.possible_file(path));
-            let [Some(a), Some(b)] = files else {
-                return None;
-            };
-            Some(GroupRow {
-                level: Level::Possible.as_str(),
-                reason: found.reason.clone(),
-                files: vec![a, b],
-            })
+    let pair = |found: &SoundMatch| {
+        let files = [&found.a, &found.b].map(|path| builder.possible_file(path));
+        let [Some(a), Some(b)] = files else {
+            return None;
+        };
+        Some(GroupRow {
+            level: Level::Possible.as_str(),
+            reason: found.reason.clone(),
+            files: vec![a, b],
         })
-        .collect();
-    groups.extend(possible);
+    };
+    let possible = report.possible.par_iter().filter_map(pair);
+    groups.extend(possible.collect::<Vec<_>>());
+    let kept = report.kept.par_iter().filter_map(pair).collect();
     let removable: HashMap<&PathBuf, &BrokenFile> = broken
         .broken
         .iter()
@@ -216,6 +217,7 @@ pub fn build(report: &Report, plan: &Plan, broken: &Plan, ids: &Ids) -> Results 
     });
     Results {
         groups,
+        kept,
         problems: problems.collect(),
         files: report.files,
     }
